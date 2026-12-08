@@ -1,5 +1,4 @@
-"""Sigma rule renderer. Verified against sigmahq.io's official specification (see
-../../lab-notes/format-research.md) — not general knowledge.
+"""Sigma rule renderer. Verified against sigmahq.io's official specification — not general knowledge.
 
 Sigma is a log-detection format, not a network-packet-capture format: its `logsource`/`detection`
 model describes structured LOG FIELDS (e.g. a firewall or IDS log's own fields), not raw bytes on
@@ -81,9 +80,14 @@ def render(record: CheckRecord, mode: str) -> Optional[str]:
     if not block or not block.get("patterns"):
         return None
 
+    from core.pattern_quality import usable_patterns, renders_on_ip
+    # A raw-L2 (non-IP) protocol has no payload log field a Sigma rule could key on — same decision the
+    # suricata/zeek renderers make. Emit nothing; the faithful detector is the Zeek packet analyzer.
+    if not renders_on_ip(record.detection_hints):
+        return None
+
     # Drop trivially-generic patterns (noise in any format). Sigma matches log fields, not a
     # reassembled stream, so the stream-unsafe gate does not apply here. See core/pattern_quality.py.
-    from core.pattern_quality import usable_patterns
     selections = {}
     for i, pattern in enumerate(usable_patterns(block["patterns"])):
         key, sel = _pattern_to_selection(pattern, i)
@@ -101,7 +105,15 @@ def render(record: CheckRecord, mode: str) -> Optional[str]:
         f"field-name compatibility with your actual log source before deploying.]"
     )
 
-    condition = "selection" if len(selections) == 1 else "1 of selection*"
+    # Combine >1 selection per the block's declared `match` (the generator requires it when a mode
+    # has >1 pattern). "any" -> OR the selections (`1 of`), "all" -> AND them (`all of`). A lone
+    # selection ignores it. Default "all" defensively if a check slips the generator's requirement.
+    if len(selections) == 1:
+        condition = "selection"
+    elif (block.get("match") or "all").lower() == "any":
+        condition = "1 of selection*"
+    else:
+        condition = "all of selection*"
 
     tags = [f"detection_gen.mode.{mode}"]
     if record.fingerprint_precondition and record.fingerprint_precondition.get("vendor"):

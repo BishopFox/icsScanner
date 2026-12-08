@@ -26,10 +26,39 @@ from __future__ import annotations
 from core.check import Check, CheckResult, CheckStatus
 from core.target import Target
 
+import socket
+
 try:
     import paramiko
+    from paramiko.transport import Transport as _ParamikoTransport
 except ImportError:
     paramiko = None
+    _ParamikoTransport = None
+
+_LEGACY_HOSTKEY_PATCHED = False
+
+
+def _enable_legacy_ssh_rsa_hostkeys() -> None:
+    """Re-enable SHA-1 ``ssh-rsa`` host keys that paramiko >=3 dropped by default.
+
+    Many long-lived ICS/OT devices (e.g. OpenSSH 6.x) present only an ``ssh-rsa`` (SHA-1)
+    host key; modern paramiko refuses to negotiate it (IncompatiblePeer), so this check would
+    silently fail to connect to exactly the aging devices it exists to find. Host-key trust is
+    not the security property here — the check tests a known credential and accepts any host
+    key — so restoring legacy host-key reach is correct and scoped. Idempotent; modern
+    algorithms stay preferred, ssh-rsa is only a fallback.
+    """
+    global _LEGACY_HOSTKEY_PATCHED
+    if _LEGACY_HOSTKEY_PATCHED or paramiko is None:
+        return
+    try:
+        from cryptography.hazmat.primitives import hashes
+        paramiko.RSAKey.HASHES.setdefault("ssh-rsa", hashes.SHA1)
+        paramiko.RSAKey.HASHES.setdefault("ssh-rsa-cert-v01@openssh.com", hashes.SHA1)
+        _ParamikoTransport._key_info.setdefault("ssh-rsa", paramiko.RSAKey)
+    except Exception:
+        pass
+    _LEGACY_HOSTKEY_PATCHED = True
 
 
 class SshDefaultCredsCheck(Check):
@@ -66,25 +95,38 @@ class SshDefaultCredsCheck(Check):
         )
 
     def _try_one(self, host: str, port: int, username: str, password: str, timeout: float) -> str:
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        # Low-level Transport (not SSHClient) so we can offer legacy ssh-rsa host keys for old
+        # ICS sshd. auth_password only ever tests the supplied password — no keys, no agent —
+        # the same guarantee the previous look_for_keys=False/allow_agent=False gave.
+        _enable_legacy_ssh_rsa_hostkeys()
+        sock = None
+        transport = None
         try:
-            client.connect(
-                host,
-                port=port,
-                username=username,
-                password=password,
-                timeout=timeout,
-                look_for_keys=False,
-                allow_agent=False,
-            )
-            return "auth_ok"
+            sock = socket.create_connection((host, port), timeout=timeout)
+            transport = paramiko.Transport(sock)
+            try:
+                if "ssh-rsa" not in transport._preferred_keys:
+                    transport._preferred_keys = tuple(transport._preferred_keys) + ("ssh-rsa",)
+            except Exception:
+                pass
+            transport.start_client(timeout=timeout)
+            transport.auth_password(username, password)
+            return "auth_ok" if transport.is_authenticated() else "auth_failed"
         except paramiko.AuthenticationException:
             return "auth_failed"
         except Exception:
             return "conn_error"
         finally:
-            client.close()
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
 
     def _result(self, target: Target, status: CheckStatus, description: str = "") -> CheckResult:
         return CheckResult(

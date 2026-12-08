@@ -314,7 +314,7 @@ def run_discover(args: argparse.Namespace) -> int:
             print(f"[discovery] Active ARP scan of {args.cidr} (interface: {args.iface or 'auto-detect'})...")
             devices = arp_scan(cidr=args.cidr, iface=args.iface, timeout=args.timeout, force=args.force)
     elif args.discover_mode == "sniff":
-        from core.passive import run_passive, correlate_cves
+        from core.passive import run_passive, correlate_cves, annotate_bootp_enip_cooccurrence
         native_dets: list = []
         matchers = None
         if getattr(args, "detections", False):
@@ -338,6 +338,7 @@ def run_discover(args: argparse.Namespace) -> int:
             devices = run_passive(iface=args.span, window=args.window,
                                   matchers=matchers, detections_out=native_dets)
         findings = correlate_cves(devices) if args.cve else []
+        findings += annotate_bootp_enip_cooccurrence(devices)   # asset-class tag, zero-packet, --cve-independent
         if getattr(args, "push_malcolm", None) and findings:
             _push_findings_to_malcolm(args.push_malcolm, findings,
                                       getattr(args, "malcolm_token", None), getattr(args, "malcolm_insecure", False))

@@ -285,8 +285,26 @@ def _bacnet_apdu(payload: bytes) -> Optional[bytes]:
 
 
 # ── per-protocol adapters: pkt dict -> FingerprintResult|None (identity sender = pkt['src_*']) ──
+# ENIP encapsulation commands (spec) — used to confirm a 44818/2222 frame is really EtherNet/IP before
+# tagging a host as an ENIP participant, so unrelated traffic to those ports doesn't false-tag.
+_ENIP_COMMANDS = {0x0000, 0x0004, 0x0063, 0x0064, 0x0065, 0x0066, 0x006F, 0x0070, 0x0072, 0x0073}
+
+
 def _pa_enip(pkt: dict) -> Optional[FingerprintResult]:
-    return parse_enip_list_identity(pkt["payload"])
+    data = pkt["payload"]
+    res = parse_enip_list_identity(data)
+    if res is not None:
+        return res            # a ListIdentity reply -> full device identity (vendor/model/revision)
+    # No parseable identity, but the host may still PARTICIPATE in EtherNet/IP as an originator /
+    # explicit-messaging endpoint (e.g. a commissioning tool that only sends ListIdentity requests and
+    # never answers — confirmed live for the Beijer/CREVIS BOOTP tool, AGENT-NOTES.md 2026-11-21). Tag
+    # that low-confidence as `enip-port` so the BOOTP+ENIP co-occurrence can catch an originate-only
+    # speaker. Gate on a valid ENIP encapsulation command so non-ENIP traffic to 44818/2222 is ignored.
+    if len(data) >= 24 and struct.unpack_from("<H", data, 0)[0] in _ENIP_COMMANDS:
+        return FingerprintResult(vendor="unknown", model="EtherNet/IP endpoint (no identity)",
+                                 confidence="low", method="enip_port_activity",
+                                 extra={"protocol": "enip-port"})
+    return None
 
 
 def _pa_modbus(pkt: dict) -> Optional[FingerprintResult]:
@@ -845,11 +863,77 @@ def parse_profinet_dcp_frame(frame: bytes) -> Optional[FingerprintResult]:
                              method="profinet_dcp_passive", extra={"protocol": "profinet_dcp", **out})
 
 
+# ── BOOTP (RFC 951) — legacy IP-assignment, distinguished from DHCP ──────────────────────────────────
+# A BOOTP *server* on a modern segment is itself notable, and a host that both serves BOOTP and speaks
+# EtherNet/IP is the remote-I/O commissioning-tool class (CREVIS / Beijer IOGuidePro / Unitronix BOOTP
+# server bundling the Pyramid Solutions NetStaX ESDK; see AGENT-NOTES.md 2026-11-21). The co-occurrence
+# correlation lives at the inventory layer and keys on a BOOTREPLY (role=server, op=2) + ENIP on one host
+# — NOT on a BOOTREQUEST, whose sender is the I/O device being commissioned (which also speaks ENIP and
+# would false-positive). We do NOT flag DHCP: DHCP rides the same wire format, so a frame carrying the
+# DHCP magic cookie AND a DHCP-Message-Type (option 53) is DHCP, not the BOOTP signal, and is dropped.
+# Reply wire quirks (vendor/`vend` area contents, which optional fields the tool fills) are surfaced in
+# `extra` for a capture to characterise; no byte-level reply-builder signature is asserted here yet.
+_BOOTP_MAGIC_COOKIE = b"\x63\x82\x53\x63"   # RFC 1497; present in DHCP and RFC1497-extended BOOTP
+
+
+def parse_bootp_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Parse a BOOTP (RFC 951) frame; return a FingerprintResult for a non-DHCP BOOTP frame, else None.
+
+    Returns None for DHCP (magic cookie + option 53 present), for malformed frames, and for non-Ethernet
+    hardware types. Attribution is left to the dispatcher (frame sender); `extra` carries role/op so the
+    inventory co-occurrence rule can require role=server."""
+    if len(payload) < 236:                               # BOOTP fixed header is 236 bytes
+        return None
+    op, htype, hlen = payload[0], payload[1], payload[2]
+    if op not in (1, 2) or htype != 1 or hlen != 6:      # BOOTREQUEST/REPLY over Ethernet (6-byte MAC)
+        return None
+    # DHCP discrimination: scan the options area for the magic cookie + a DHCP-Message-Type (opt 53).
+    is_dhcp = False
+    if len(payload) >= 240 and payload[236:240] == _BOOTP_MAGIC_COOKIE:
+        i = 240
+        while i < len(payload):
+            opt = payload[i]
+            if opt == 0xFF:                              # End
+                break
+            if opt == 0x00:                              # Pad
+                i += 1
+                continue
+            if i + 1 >= len(payload):
+                break
+            olen = payload[i + 1]
+            if opt == 53:                                # DHCP Message Type -> this is DHCP, not BOOTP
+                is_dhcp = True
+                break
+            i += 2 + olen
+    if is_dhcp:
+        return None
+    chaddr = payload[28:28 + hlen]
+    client_mac = ":".join(f"{b:02x}" for b in chaddr) if len(chaddr) == 6 else None
+    yiaddr = ".".join(str(b) for b in payload[16:20])    # assigned IP (meaningful in a reply)
+    siaddr = ".".join(str(b) for b in payload[20:24])    # next-server IP
+    role = "server" if op == 2 else "client"
+    model = "BOOTP server" if op == 2 else "BOOTP client (remote-I/O)"
+    # Surface the vendor-specific area head (post-cookie, or the raw `vend` field) for capture analysis.
+    vend = payload[240:256] if (len(payload) >= 240 and payload[236:240] == _BOOTP_MAGIC_COOKIE) else payload[236:252]
+    return FingerprintResult(
+        vendor="unknown", model=model, confidence="low", method="bootp_passive",
+        extra={"protocol": f"bootp-{role}", "role": role, "op": op,
+               "assigned_ip": yiaddr if op == 2 else None, "next_server": siaddr,
+               "client_mac": client_mac, "vend_head": vend.hex()},
+    )
+
+
+def _pa_bootp(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_bootp_frame(pkt["payload"])
+
+
 # Dispatch tables: a parser is a candidate when EITHER the src or dst port matches (identity can ride a
 # response from the server port or a broadcast). Each adapter self-validates and returns None if the
 # frame isn't its identity frame.
 _UDP_PORT_PARSERS: dict[int, Callable] = {
     44818: _pa_enip, 2222: _pa_enip,
+    67: _pa_bootp, 68: _pa_bootp,                       # BOOTP server/client (non-DHCP); co-occ w/ ENIP
+
     47808: _pa_bacnet,
     3671: _pa_knxnet,
     9600: _pa_fins,
@@ -1544,6 +1628,43 @@ def correlate_cves(devices: list, registry=None) -> list:
             dev.extra["matched_cves"] = sorted(set(m for m in model_hits if m))
         if vendor_hits:
             dev.extra["vendor_advisories"] = sorted(set(m for m in vendor_hits if m))
+    return findings
+
+
+def annotate_bootp_enip_cooccurrence(devices: list) -> list:
+    """Flag the remote-I/O commissioning-tool asset class: a host that BOTH serves BOOTP (sent a
+    BOOTREPLY, role=server) AND speaks EtherNet/IP. That co-occurrence is the CREVIS / Beijer IOGuidePro /
+    Unitronix BOOTP-server-plus-NetStaX-ESDK class (AGENT-NOTES.md 2026-11-21). Zero packets — a pure
+    inventory heuristic over an already-built device list.
+
+    This is a CLASS heuristic, NOT a confirmed NetStaX identity and NOT a CVE assertion. BOOTP-server +
+    ENIP on one host is strong for this tool class but does not by itself prove the Pyramid Solutions
+    stack, so it annotates `dev.extra['asset_class']` and emits a LOW-confidence finding whose remediation
+    is an active EtherNet/IP ListIdentity probe to read the NetStaX Revision and version-gate
+    CVE-2026-78012 (fixed 5.6.1). It keys on role=server: a BOOTREQUEST sender is the I/O device being
+    commissioned, which also speaks ENIP and would false-positive. If a ListIdentity reply was already
+    captured passively, `dev.extra['firmware']` holds the Revision — surfaced in the note, but the CVE is
+    still left to the version-gated active candidate (and the scanner-vs-adapter role caveat in the note)."""
+    findings: list = []
+    for dev in devices:
+        protos = dev.extra.get("protocols") or []
+        # ENIP side accepts a confirmed identity reply (`enip`) OR originate-only port participation
+        # (`enip-port`) — the commissioning tool is originate-only, so it never answers ListIdentity.
+        if "bootp-server" not in protos or not ({"enip", "enip-port"} & set(protos)):
+            continue
+        dev.extra["asset_class"] = ("remote-I/O commissioning tool (BOOTP server + EtherNet/IP; "
+                                    "CREVIS/Beijer/Unitronix + Pyramid Solutions NetStaX ESDK class)")
+        rev = dev.extra.get("firmware")
+        note = ("host serves BOOTP and speaks EtherNet/IP; run an active ListIdentity probe to confirm "
+                "NetStaX ESDK and read Revision for the CVE-2026-78012 version-gate (<5.6.1)")
+        if rev and rev not in ("", "unknown"):
+            note += f"; a ListIdentity Revision was already seen passively: {rev}"
+        findings.append({
+            "ip": dev.ip, "vendor": dev.vendor, "model": dev.extra.get("model"),
+            "cve_id": None, "candidate": "bootp-enip-commissioning-tool-cooccurrence",
+            "scope": "cooccurrence", "version_confirmed": False, "disclosure_status": None,
+            "method": "passive_cooccurrence", "note": note,
+        })
     return findings
 
 

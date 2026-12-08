@@ -1,0 +1,30 @@
+# CVE-correlation candidate (NOT executable). Surfaces when a CODESYS Control V3 runtime is fingerprinted
+# (vendor "CODESYS") AND its version is below 3.5.22.40. CERT@VDE advisory VDE-2026-097 / CVE-2026-79625
+# is a race condition in the CmpMonitor2 component of the CODESYS Control V3 runtime: an authenticated
+# client with monitoring access can trigger incorrect data or a denial of service. Affected 3.0.0.0 to
+# below 3.5.22.40 (V3); fixed 3.5.22.40. V4 SL fixed 4.23.0.0 (separate range). The CODESYS Development
+# System is out of scope (not affected in default configuration). Published per CERT@VDE; ships.
+# Version-gated exposure correlation, not an active exploit check.
+
+check_id: candidate-codesys-control-v3-pre-3-5-22-40-cmpmonitor2
+protocol: codesys
+cve_id: CVE-2026-79625
+severity: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:H/A:H (8.1 HIGH)"
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "CODESYS"
+  version:
+    min: "3.0.0.0"
+    fixed: "3.5.22.40"
+advisory_url: "https://certvde.com/en/advisories/VDE-2026-097"
+references:
+  - "https://nvd.nist.gov/vuln/detail/CVE-2026-79625"
+  - "https://certvde.com/en/advisories/VDE-2026-097"
+  - "CODESYS Control V3 3.0.0.0 <= v < 3.5.22.40 (VDE-2026-097): CVE-2026-79625, race condition in CmpMonitor2; an authenticated monitoring client can cause incorrect data or DoS; CVSS 7.2 (4.0) / 8.1 (3.1 per advisory). V4 SL fixed 4.23.0.0."
+description: >
+  A CODESYS Control V3 runtime below 3.5.22.40 was fingerprinted. Such runtimes are affected by
+  CVE-2026-79625 (VDE-2026-097), a race condition in the CmpMonitor2 component that an authenticated
+  client with monitoring access can use to cause incorrect data or a denial of service. Surfaced by the
+  CODESYS fingerprint when the OPC UA ProductUri version parses below 3.5.22.40. Fingerprint and version
+  exposure correlation, not an active exploit; confirm the runtime build against the CERT@VDE advisory.

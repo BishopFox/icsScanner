@@ -94,6 +94,7 @@ detection_hints:
         regex: "<Cmd_LogOn><authentication user=\"administrator\" pwd=\"1703\"/>"
   broad:
     description: "Any POST to /sicweb-ajax/auth carrying a Cmd_LogOn XML body against a SICAM A8000 device — the vulnerability class (default/weak SICAM WEB credentials), not the specific guessed value"
+    match: all
     patterns:
       - context: request
         regex: "POST /sicweb-ajax/auth"

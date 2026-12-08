@@ -71,11 +71,33 @@ def is_stream_safe(pattern: dict) -> bool:
     return bool(pattern.get("stream_safe", True))
 
 
+def renders_on_ip(hints: dict) -> bool:
+    """False for a raw-L2 (non-IP) transport, whose byte/regex patterns NO byte-pattern renderer can
+    express: a Suricata rule header has no L2 proto, a Zeek signature keys on an IP connection, and a
+    Sigma/ESCU payload field assumes an IP-reassembled stream. PROFINET DCP (transport: ethernet,
+    EtherType 0x8892) is the motivating case; its faithful detector is the Spicy packet-analyzer
+    policy (zeek_protocol renderer). One predicate so sigma/escu/suricata/zeek make the same call —
+    suricata layers its own rule-header-proto validity check on top of this."""
+    return (hints or {}).get("transport", "tcp") in ("tcp", "udp")
+
+
+def has_match_content(pattern: dict) -> bool:
+    """True only if the pattern carries something a byte/regex renderer can match on (`bytes` or
+    `regex`). A pattern with neither (e.g. just `context: request`) has no renderable content — the
+    `match: all` loops skip it via if/elif, but the `match: any` alternation would otherwise call a
+    frag helper that does `pattern["regex"]` and raise KeyError, aborting the whole run. Dropping it
+    here keeps every renderer (sigma, escu, suricata, zeek) consistent. No corpus pattern is keyless
+    today, so this changes no output; it closes the any/all divergence a future one would hit."""
+    return isinstance(pattern, dict) and ("bytes" in pattern or "regex" in pattern)
+
+
 def usable_patterns(patterns, *, stream: bool = False) -> list:
-    """Filter a pattern list: always drop trivially-generic patterns; additionally drop stream-unsafe
-    ones when rendering for a stream-reassembly engine (stream=True)."""
+    """Filter a pattern list: always drop trivially-generic and content-less patterns; additionally
+    drop stream-unsafe ones when rendering for a stream-reassembly engine (stream=True)."""
     out = []
     for p in patterns or []:
+        if not has_match_content(p):
+            continue
         if is_trivially_generic(p):
             continue
         if stream and not is_stream_safe(p):
