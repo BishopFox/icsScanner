@@ -188,7 +188,8 @@ def _run_discovery_job(job: DiscoveryJob, body: dict) -> None:
             )
         elif mode == "sniff":
             # Passive SPAN/TAP or pcap capture, or Zeek/ICSNPP log ingest — transmits nothing.
-            from core.passive import run_passive, correlate_cves, ingest_zeek_logs
+            from core.passive import (run_passive, correlate_cves, ingest_zeek_logs,
+                                       annotate_bootp_enip_cooccurrence)
             source = body.get("source")
             native_dets: list = []
             matchers = None
@@ -215,8 +216,11 @@ def _run_discovery_job(job: DiscoveryJob, body: dict) -> None:
                                       window=float(body.get("window", 60.0)),
                                       matchers=matchers, detections_out=native_dets,
                                       on_progress=_progress)
+            cooc = annotate_bootp_enip_cooccurrence(devices)   # asset-class tag, zero-packet, cve-independent
             if body.get("cve"):
                 job.findings = correlate_cves(devices)  # annotates each device's matched_cves too
+            if cooc:
+                job.findings = (job.findings or []) + cooc
             if native_dets:
                 from core.detections import summarize_detections
                 job.detections = summarize_detections(

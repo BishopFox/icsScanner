@@ -24,9 +24,9 @@ DETGEN = REPO / "detection-gen" if (REPO / "detection-gen" / "generate.py").exis
 sys.path.insert(0, str(REPO))
 
 from core.registry import CheckRegistry, load_check_metadata          # noqa: E402
-from core.check import DisclosureStatus, Confidence                   # noqa: E402
+from core.check import DisclosureStatus, Confidence, SHIPPABLE_DISCLOSURE_STATUSES  # noqa: E402
 
-SHIPPABLE = {DisclosureStatus.PUBLIC, DisclosureStatus.DISCLOSED_FIXED}
+SHIPPABLE = SHIPPABLE_DISCLOSURE_STATUSES
 
 # finding buckets
 BLOCK, WARN, INFO = "blocker", "warning", "info"
@@ -153,11 +153,16 @@ def part_b(ctx):
         except Exception as e:
             add(WARN, "B1-render", f"could not run generate.py: {type(e).__name__}: {str(e)[:100]}")
 
-    # B2 coverage: armed checks with detection_hints should have output in detection-gen/output
+    # B2 coverage: armed SHIPPABLE checks with detection_hints should have output in
+    # detection-gen/output. Undisclosed/pending-fix checks are skipped: detection-gen deliberately
+    # generates no output for a non-shippable check by default (it is embargo-aware), so expecting
+    # output for one would be a false warning.
     out_dir = DETGEN / "output"
     if out_dir.exists():
         out_blob = " ".join(p.name for p in out_dir.glob("**/*"))
         for y, m in ctx["armed"].items():
+            if m.disclosure_status not in SHIPPABLE:
+                continue
             if m.detection_hints and _has_patterns(m.detection_hints):
                 slug = m.check_id.replace("_", "-")
                 if slug not in out_blob and m.check_id not in out_blob:

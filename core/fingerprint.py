@@ -5366,6 +5366,352 @@ def probe_franklin_fueling_web_identity(host: str, port: int = 443, timeout: flo
                        "is WebAuthn/FIDO2 -- interface reachability, not a credential bypass."})
 
 
+# ── ProMinent "taco" water-treatment controller web identity (HTTP, port 80) ─────────────────────
+# Added 2026-11-19 (WWS coverage). ProMinent's Aegis II (cooling-tower biocide controller), DCM3/
+# DCM5b (Dulcometer dosing) and SF5 controllers share one embedded web stack -- a ".cgi file server"
+# the firmware itself calls "taco". Markers are FIRMWARE-VERIFIED (no live device) from the 2024-25
+# update images AP/APX/APQ/APS: served pages carry a `method="get" action="/taco.cgi"` form plus
+# `./css/taco.css` + `./js/taco.js`, and the device uses the `/taco.cgi?F0=..&F1=..` command grammar.
+# The httpd has a literal "taco.cgi with no command runs" default branch, so a parameterless GET is a
+# benign read and does NOT count toward the firmware's "5 incorrect logins" lockout (a login is a
+# SPECIFIC command, not any GET). The web UI is reachable unauthenticated (status-only per ProMinent
+# manuals), so this is an exposure/identity fingerprint, NOT a credential bypass.
+#   Read-only: GET "/" then (fallback) a no-command GET "/taco.cgi"; never sends credentials or any
+#   F0/F1 command value (F8 = factory reset). Exercised against a mock in
+#   tests/smoke_test_prominent_taco_web_identity.py.
+#   CAUTION: the bare "taco.cgi" token is not vendor-unique (cf. Taco Inc. HVAC controls), so a
+#   ProMinent brand string echoed in the page is REQUIRED for 'high'; taco markers alone are 'low'.
+_PROMINENT_BRAND = ("prominent", "aegis", "dulco")
+
+
+def _prominent_http_get(host: str, port: int, path: str, timeout: float):
+    """One unauthenticated HTTP(S) GET; returns the raw decoded response (headers+body) or None."""
+    request = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ics-scanner\r\n"
+               "Accept: */*\r\nConnection: close\r\n\r\n").encode()
+    sock = None
+    data = b""
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        if port in (443, 8443):  # some units may front the UI with TLS
+            import ssl as _ssl
+            sock = _ssl._create_unverified_context().wrap_socket(sock, server_hostname=host)
+        sock.sendall(request)
+        while len(data) < 16384:
+            try:
+                chunk = sock.recv(4096)
+            except _socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return data.decode("latin-1", "replace")
+
+
+def _prominent_taco_markers(resp: str) -> bool:
+    """Firmware-exact taco signature: the /taco.cgi form action plus a taco.js/taco.css asset ref."""
+    low = resp.lower()
+    return "/taco.cgi" in low and ("taco.js" in low or "taco.css" in low)
+
+
+def probe_prominent_taco_web_identity(host: str, port: int = 80, timeout: float = 5.0) -> FingerprintResult:
+    """Active ProMinent taco-platform controller web-identity probe. Matches the firmware-exact taco
+    web markers (`/taco.cgi` form action + taco.js/taco.css) in GET "/", falling back to a benign
+    no-command GET "/taco.cgi". Vendor is confirmed ProMinent only when a brand string is echoed in the
+    page ('high'); taco markers without a brand are reported at 'low' (the bare taco.cgi token is not
+    vendor-unique). Fails closed. Read-only; sends no credentials and no F0/F1 commands."""
+    root = _prominent_http_get(host, port, "/", timeout)
+    if root is None:
+        return FingerprintResult(confidence="none", method="prominent_taco_unreachable")
+    resp, path = root, "/"
+    if not _prominent_taco_markers(root):
+        cgi = _prominent_http_get(host, port, "/taco.cgi", timeout)  # benign: "no command runs"
+        if cgi is None or not _prominent_taco_markers(cgi):
+            return FingerprintResult(confidence="none", method="prominent_taco_mismatch")
+        resp, path = cgi, "/taco.cgi"
+    low = resp.lower()
+    brand = next((b for b in _PROMINENT_BRAND if b in low), None)
+    model = "taco-platform water-treatment controller"
+    if "aegis" in low:
+        model = "Aegis II cooling-tower controller"
+    return FingerprintResult(
+        vendor="ProMinent",
+        model=model,
+        confidence="high" if brand else "low",
+        method="prominent_taco_web",
+        extra={"protocol": "prominent_taco_web", "port": port, "path": path,
+               "brand_echoed": bool(brand),
+               "note": "taco .cgi web stack shared by ProMinent Aegis II / DCM3 / DCM5b / SF5 "
+                       "(firmware-verified markers). Pre-auth web UI is status-only -- exposure/"
+                       "identity, not a credential bypass. 'low' when no ProMinent brand string is "
+                       "echoed on the unauth page (bare taco.cgi is not vendor-unique; distinguish "
+                       "from Taco Inc. HVAC controls on a live check)."})
+
+
+# ── Teledyne ISCO Signature flow-meter web identity (HTTP) ────────────────────────────────────────
+# Added 2026-11-21. FIRMWARE-DERIVED (no live unit) from the Teledyne ISCO Signature flow-meter firmware
+# 4300V138.bin (water/wastewater flow metering). The device runs an embedded web admin server; its
+# pre-auth passcode-login page is served as-is and carries ISCO-web-family markers: the login form posts
+# to `check_passcode.html`, and pages declare meta `no_session_id` / `no_admin_session`. The "Signature"
+# brand string appears in the rendered menu/title. Privileged pages (firmware.html/reboot.html/config)
+# are passcode-gated server-side. The main instrument protocol is TCP/1700 (noted, not probed). This is
+# an exposure/identity fingerprint, NOT a credential test. CANDIDATE: marker logic is firmware-derived and
+# not yet validated against a live unit, so confidence is capped (see the probe docstring).
+_ISCO_SIG_LOGIN = "check_passcode.html"
+_ISCO_SIG_META = ("no_session_id", "no_admin_session")
+
+
+def _isco_http_get(host: str, port: int, path: str, timeout: float):
+    """One unauthenticated HTTP(S) GET; returns the raw decoded response (headers+body) or None."""
+    req = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ics-scanner\r\n"
+           "Accept: */*\r\nConnection: close\r\n\r\n").encode()
+    sock = None
+    data = b""
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        if port in (443, 8443):
+            import ssl as _ssl
+            sock = _ssl._create_unverified_context().wrap_socket(sock, server_hostname=host)
+        sock.sendall(req)
+        while len(data) < 16384:
+            try:
+                chunk = sock.recv(4096)
+            except _socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return data.decode("latin-1", "replace")
+
+
+def probe_isco_signature_identity(host: str, port: int = 80, timeout: float = 5.0) -> FingerprintResult:
+    """Active Teledyne ISCO Signature flow-meter web-identity probe. FIRMWARE-DERIVED markers from the
+    Signature web firmware (4300V138.bin): the pre-auth passcode login page posts to `check_passcode.html`
+    and carries meta `no_session_id` / `no_admin_session`. Vendor is reported only when those ISCO-web
+    markers match; 'high' additionally requires the "signature" brand echoed on the page (login/menu
+    title), else 'low' (the ISCO web stack may be shared with other ISCO flow instruments). Read-only: one
+    unauthenticated GET "/" (no action pages requested, no credentials sent). Fails closed. CANDIDATE: not
+    yet validated against a live unit."""
+    resp = _isco_http_get(host, port, "/", timeout)
+    if resp is None:
+        return FingerprintResult(confidence="none", method="isco_signature_unreachable")
+    low = resp.lower()
+    if _ISCO_SIG_LOGIN not in low or not any(m in low for m in _ISCO_SIG_META):
+        return FingerprintResult(confidence="none", method="isco_signature_mismatch")
+    brand = "signature" in low
+    return FingerprintResult(
+        vendor="Teledyne ISCO",
+        model="Signature flow meter" if brand else "ISCO web-UI flow instrument",
+        confidence="high" if brand else "low",
+        method="isco_signature_web",
+        extra={"protocol": "isco_signature_web", "port": port, "brand_echoed": brand,
+               "note": "Teledyne ISCO water/wastewater flow meter embedded web admin (passcode-gated: "
+                       "firmware update / reboot / config behind check_passcode.html). Main instrument "
+                       "protocol = TCP/1700 (not probed). Markers firmware-derived from 4300V138.bin, NOT "
+                       "live-validated; 'low' without the Signature brand string (ISCO web stack may be "
+                       "shared across flow instruments). Exposure/identity only -- not a credential test."})
+
+
+# ── Robustel RobustOS router web-identity + documented-default advisory (TLS cert) ───────────────
+# Added 2026-12-01. Firmware-sweep finding: every RobustOS cellular router (R151x/R1520/R201x/R3000/
+# R5010/R5030/R1320/M1200) serves its management web UI over nginx HTTPS with a Robustel-CA-signed
+# certificate (issuer CN="Robustel CA"; subject O="GuangZhou Robustel Technologies Co., Limited",
+# CN="Web Server") — a deterministic, fleet-wide identity marker confirmed across 8 device families.
+# This probe reads ONLY the server's public TLS certificate (one handshake; no credentials, no login)
+# and, on a Robustel cert, reports the device plus the DOCUMENTED factory default admin/admin (the
+# admin account is UID 0 / root-equivalent). Identity + documented-default ADVISORY only — NOT a
+# credential test (RobustOS logs in via POST /action/weblogin; the active default-cred check is held
+# pending one live login-success capture, see candidate-robustel-robustos-admin-default-password).
+# The fleet-shared private-key compromise is a SEPARATE, undisclosed finding and is NOT surfaced here.
+def _robustel_peer_cert_der(host: str, port: int, timeout: float):
+    import socket as _s, ssl as _ssl
+    try:
+        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = _ssl.CERT_NONE
+        with _s.create_connection((host, port), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                return tls.getpeercert(binary_form=True)
+    except Exception:
+        return None
+
+
+def probe_robustel_robustos_identity(host: str, port: int = 443, timeout: float = 5.0) -> FingerprintResult:
+    """Robustel RobustOS router web-identity + documented-default advisory. Reads only the server's
+    public TLS certificate (one handshake; no credentials, no login attempt). A Robustel-CA-signed
+    web-server cert (issuer "Robustel CA" / subject org "GuangZhou Robustel Technologies")
+    deterministically identifies a RobustOS router; the result advises the DOCUMENTED factory default
+    admin/admin (admin = UID 0, root-equivalent; root itself locked). Identity + documented-default
+    advisory ONLY, not a credential test — the active default-cred check is held pending a live
+    login-success capture. 'high' when the as-shipped default cert is seen, 'low' on any other
+    Robustel-named cert. Fails closed. Markers firmware-derived (not live-validated)."""
+    der = _robustel_peer_cert_der(host, port, timeout)
+    if der is None:
+        return FingerprintResult(confidence="none", method="robustel_robustos_unreachable")
+    try:
+        from cryptography import x509
+        cert = x509.load_der_x509_certificate(der)
+        subj = cert.subject.rfc4514_string()
+        iss = cert.issuer.rfc4514_string()
+    except Exception:
+        return FingerprintResult(confidence="none", method="robustel_robustos_cert_parse_error")
+    if "robustel" not in (subj + " " + iss).lower():
+        return FingerprintResult(confidence="none", method="robustel_robustos_mismatch")
+    shipped = "robustel ca" in iss.lower() and "web server" in subj.lower()
+    return FingerprintResult(
+        vendor="Robustel",
+        model="RobustOS cellular router",
+        confidence="high" if shipped else "low",
+        method="robustel_robustos_tls",
+        extra={"protocol": "robustel_robustos_tls", "port": port,
+               "cert_subject": subj, "cert_issuer": iss, "default_cert": shipped,
+               "note": "Robustel RobustOS cellular router (management web UI, nginx HTTPS). DOCUMENTED "
+                       "factory default credential admin/admin; the 'admin' account is UID 0 "
+                       "(root-equivalent) and 'root' is locked, so an unchanged unit grants "
+                       "root-equivalent access with a published default -- verify it was changed. "
+                       "Identity + documented-default advisory only; NOT a credential test (RobustOS "
+                       "logs in via POST /action/weblogin). Markers firmware-derived."})
+
+
+# ── Open Automation Software (OAS) Platform identity (HTTP REST, /OASREST/v2) ─────────────────────
+# Added 2026-11-20. OAS Platform / OAS Engine is a networked .NET SCADA / IIoT data-broker (NOT device
+# firmware). Markers are FIRMWARE-VERIFIED (no live instance) from the OAS 22.03.0000 Linux build: the
+# REST API is served at the OAS-unique path `/OASREST/v2` (assembly OPCSystemsService.OASRESTv2.RESTAPI;
+# also `/OASREST/v2/ws/{token}` + `/OPCREST`), and the product string is "Open Automation Software".
+# Cisco Talos documented (2022-2023) that the REST API is reachable WITHOUT authentication
+# (CVE-2022-26833), so a benign unauthenticated GET of the REST base identifies the platform. This is an
+# exposure/identity fingerprint that feeds CVE correlation (the OAS Talos cluster via
+# candidate-cve-2022-26833-oas), NOT a credential test or exploit. Read-only: one GET of /OASREST/v2; no
+# credentials, no writes. Default OAS web/REST host port = TCP/58725 (CONFIRMED from the 22.03 install:
+# mcp_http_config.json binds http://localhost:58725/mcp, and the same Kestrel host serves /OASREST/v2);
+# operator-configurable, so the probe also matches whatever port it is given (TLS on 443/8443). The
+# separate OAS config/data port TCP/58727 (cleartext, CVE-2022-26077) is noted in the result but not
+# probed here.
+_OAS_REST_PATH = "/OASREST/v2"
+# Unauthenticated OAS identity endpoint (decompiled from OASEngineService.dll, OPCSystemsService.
+# OASRESTv2.RESTAPI): GET /OASREST/v2/webconfig/secureinfo returns exactly {"securePort":N,"enabled":b}
+# with NO credentials (it is mapped before auth and exempted from the Require-Secure-REST gate). When
+# plaintext REST is disabled, that gate instead returns a 403 whose body names "Require Secure REST".
+_OAS_SECUREINFO_PATH = "/OASREST/v2/webconfig/secureinfo"
+_OAS_MARKERS = ("open automation software", "oasrest", "/oasrest/v2", "oas engine")
+# OAS self-signed TLS certificate identity (decompiled from the 22.03 OASConfiguration client:
+# subject/issuer "CN=Open Automation Software@localhost/O=Open Automation Software"). When OAS TLS is
+# enabled on a port, the server presents this cert; the O/CN strings appear verbatim in the DER, so a
+# plain substring match on the cert bytes is a definitive OAS marker without a cert-parsing dependency.
+_OAS_CERT_MARKER = b"Open Automation Software"
+
+
+def _oas_cert_has_marker(host: str, port: int, timeout: float) -> bool:
+    """TLS handshake only (no application data sent): True when the server certificate carries the OAS
+    identity marker. Returns False on any connect/TLS failure (just 'not an OAS TLS endpoint here')."""
+    import ssl as _ssl_oas
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        ctx = _ssl_oas.SSLContext(_ssl_oas.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = _ssl_oas.CERT_NONE
+        sock = ctx.wrap_socket(sock, server_hostname=host)
+        der = sock.getpeercert(binary_form=True) or b""
+        return _OAS_CERT_MARKER in der
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def probe_oas_identity(host: str, port: int = 58725, timeout: float = 5.0) -> FingerprintResult:
+    """Active Open Automation Software (OAS) Platform identity probe. Two read-only vectors, no
+    credentials, fail-closed: (1) a TLS handshake whose server cert carries O/CN "Open Automation
+    Software" is DEFINITIVE (when OAS TLS is enabled, incl. the config port TCP/58727); (2) otherwise an
+    unauthenticated GET of the firmware-known REST base /OASREST/v2 (unauth per CVE-2022-26833) with an
+    OAS marker (the OAS-unique path merely served, non-404, is a weaker positive). Feeds the OAS Talos
+    CVE cluster via candidate-cve-2022-26833-oas."""
+    if _oas_cert_has_marker(host, port, timeout):
+        return FingerprintResult(
+            vendor="Open Automation Software", model="OAS Platform (OAS Engine)",
+            firmware="unknown", confidence="high", method="oas_tls_cert",
+            extra={"protocol": "oas_tls", "port": port,
+                   "note": "server TLS cert O/CN 'Open Automation Software' (decompiled from the OAS "
+                           "config client) -> definitive OAS. Known-CVE cluster (Talos 2022-2023): "
+                           "CVE-2022-26833/26077/26303 + CVE-2023-31242/34998/34353/32615 -> "
+                           "candidate-cve-2022-26833-oas. Config/data port TCP/58727 is cleartext by "
+                           "default (CVE-2022-26077)."})
+    # (2) Definitive unauthenticated endpoint: GET /OASREST/v2/webconfig/secureinfo. Firmware-exact body
+    # {"securePort":N,"enabled":b}; or the "Require Secure REST" 403 when plaintext is disabled. No creds.
+    import re as _re_oas
+    si = _franklin_http_get(host, port, _OAS_SECUREINFO_PATH, timeout)
+    if si is not None:
+        low_si = si.lower()
+        if '"secureport"' in low_si and '"enabled"' in low_si:
+            pm = _re_oas.search(r'"secureport"\s*:\s*(\d+)', low_si)
+            return FingerprintResult(
+                vendor="Open Automation Software", model="OAS Platform (OAS Engine)",
+                firmware="unknown", confidence="high", method="oas_secureinfo",
+                extra={"protocol": "oas_rest", "port": port, "path": _OAS_SECUREINFO_PATH,
+                       "secure_port": pm.group(1) if pm else None,
+                       "note": "unauth GET /OASREST/v2/webconfig/secureinfo returns {securePort,enabled} "
+                               "(firmware-exact, OASEngineService.dll) -> definitive OAS. Talos cluster "
+                               "-> candidate-cve-2022-26833-oas; config port TCP/58727 cleartext "
+                               "(CVE-2022-26077)."})
+        if "require secure rest" in low_si or "plaintext rest is disabled" in low_si:
+            return FingerprintResult(
+                vendor="Open Automation Software", model="OAS Platform (OAS Engine)",
+                firmware="unknown", confidence="high", method="oas_secure_rest_disabled",
+                extra={"protocol": "oas_rest", "port": port, "path": _OAS_SECUREINFO_PATH,
+                       "note": "OAS 'Require Secure REST' 403 on plaintext (firmware-exact) -> definitive "
+                               "OAS; secure REST is on a separate HTTPS port. candidate-cve-2022-26833-oas."})
+    # (3) Weaker fallback: the OAS-unique REST base path + brand marker.
+    resp = _franklin_http_get(host, port, _OAS_REST_PATH, timeout)  # generic unauth HTTP(S) GET
+    if resp is None:
+        return FingerprintResult(confidence="none", method="oas_unreachable")
+    low = resp.lower()
+    brand = any(m in low for m in _OAS_MARKERS)
+    status = low.split("\r\n", 1)[0]
+    served = ("http/1." in status) and (" 404 " not in status) and ("http/1.1 404" not in status)
+    if not brand and not served:
+        return FingerprintResult(confidence="none", method="oas_mismatch")
+    import re as _re_oas
+    vm = _re_oas.search(r'"?version"?\s*[:=]\s*"?v?(\d+\.\d+(?:\.\d+){0,2})', low)
+    version = vm.group(1) if vm else "unknown"
+    return FingerprintResult(
+        vendor="Open Automation Software",
+        model="OAS Platform (OAS Engine)",
+        firmware=version,
+        confidence="high" if brand else "low",
+        method="oas_rest_identity",
+        extra={"protocol": "oas_rest", "port": port, "path": _OAS_REST_PATH, "brand": bool(brand),
+               "note": "OAS Platform REST API at /OASREST/v2 (firmware-verified), reachable unauth per "
+                       "CVE-2022-26833. Known-CVE cluster (Cisco Talos 2022-2023): CVE-2022-26833/26077/"
+                       "26303 + CVE-2023-31242/34998/34353/32615 -> candidate-cve-2022-26833-oas. Also "
+                       "check the OAS config/data port TCP/58727 (cleartext, CVE-2022-26077)."})
+
+
 # ── KNXnet/IP (building automation, UDP 3671) identity + discovery ───────────────────────────────
 # KNXnet/IP is the dominant European building-automation transport (KNX over IP). Discovery is a benign,
 # documented service: a SEARCH_REQUEST to the KNX multicast group 224.0.23.12:3671 (segment sweep) or a
@@ -5448,6 +5794,10 @@ PROTOCOL_PROBES = {
     "geoscada_soap_unauth_query": probe_geoscada_soap_unauth_query,
     "geoscada_webx_identity": probe_geoscada_webx_identity,
     "franklin_fueling_web_identity": probe_franklin_fueling_web_identity,
+    "prominent_taco_web_identity": probe_prominent_taco_web_identity,
+    "isco_signature_identity": probe_isco_signature_identity,
+    "robustel_robustos_identity": probe_robustel_robustos_identity,
+    "oas_identity": probe_oas_identity,
     "robotis_motion_identity": probe_robotis_motion_identity,
     "milesight_router_identity": probe_milesight_router_identity,
     "microhawk_weblink_identity": probe_microhawk_weblink_identity,

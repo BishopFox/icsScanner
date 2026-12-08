@@ -1,0 +1,26 @@
+# CVE-correlation candidate (NOT executable). CODESYS Control V3 runtime < 3.5.21.0, fingerprinted via
+# vendor "CODESYS". CVE-2025-2595 (CERT@VDE VDE-2025-027): an unauthenticated remote attacker bypasses the
+# user management of CODESYS Visualization and reads static WebVisu files / template elements by forced
+# browsing (CWE-425); confidentiality only. Control RTE/Win (SL), HMI (SL), Runtime Toolkit in scope (the
+# Visualization component is fixed separately at 4.8.0.0; both must be updated). Published; ships.
+check_id: candidate-codesys-control-v3-pre-3-5-21-0-webvisu-forced-browsing
+protocol: codesys
+cve_id: CVE-2025-2595
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N (5.3 MEDIUM)"
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "CODESYS"
+  version:
+    fixed: "3.5.21.0"
+advisory_url: "https://certvde.com/en/advisories/VDE-2025-027"
+references:
+  - "https://nvd.nist.gov/vuln/detail/CVE-2025-2595"
+  - "https://certvde.com/en/advisories/VDE-2025-027"
+  - "CODESYS Control V3 < 3.5.21.0 (VDE-2025-027): CVE-2025-2595, unauthenticated WebVisu static-file read via forced browsing, user-management bypass (CWE-425); CVSS 3.1 5.3 (C:L). Visualization component fixed separately at 4.8.0.0."
+description: >
+  A CODESYS Control V3 runtime below 3.5.21.0 was fingerprinted. Such runtimes are affected by
+  CVE-2025-2595, an unauthenticated read of static WebVisu files/templates by forced browsing that bypasses
+  the visualization user management. Surfaced by the CODESYS fingerprint when the OPC UA ProductUri version
+  parses below 3.5.21.0. Fingerprint and version exposure correlation, not an active exploit; confirm the
+  build and whether WebVisu is served.

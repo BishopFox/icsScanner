@@ -19,7 +19,8 @@ from typing import Optional, Union
 
 import yaml
 
-from core.check import Check, CheckKind, CheckMetadata, Confidence, DisclosureStatus
+from core.check import (Check, CheckKind, CheckMetadata, Confidence, DisclosureStatus,
+                        SHIPPABLE_DISCLOSURE_STATUSES)
 
 
 def _norm_protocol(name: str) -> str:
@@ -202,5 +203,5 @@ class CheckRegistry:
         copy. Not wired to any export tooling yet (posture is private-only per
         03-STYLE-AND-DECISIONS.md) — exists now so a future export step doesn't have to invent
         this filter, mirroring icsFuzzer's PUBLIC_ALLOWLIST discipline."""
-        shippable_statuses = {DisclosureStatus.DISCLOSED_FIXED, DisclosureStatus.PUBLIC}
-        return [c for c in self._checks.values() if c.metadata.disclosure_status in shippable_statuses]
+        return [c for c in self._checks.values()
+                if c.metadata.disclosure_status in SHIPPABLE_DISCLOSURE_STATUSES]

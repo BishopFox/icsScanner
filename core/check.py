@@ -41,6 +41,15 @@ class DisclosureStatus(str, Enum):
     PUBLIC = "public"
 
 
+# The disclosure states a check may ship publicly under: already public, or disclosed with a fix
+# out. This is the ONE authoritative definition — core/registry.py:shippable() and
+# scripts/health_check.py import it. Two tools that deliberately avoid importing `core` keep a raw
+# string copy, held in step by tests/smoke_test_disclosure_guard_sync.py: scripts/export_public.py
+# (fail-closed; a core import error must never be able to widen the export) and
+# detection-gen/core/check_loader.py (standalone; its own `core` package shadows this one).
+SHIPPABLE_DISCLOSURE_STATUSES = frozenset({DisclosureStatus.PUBLIC, DisclosureStatus.DISCLOSED_FIXED})
+
+
 class Confidence(str, Enum):
     """A check's `confidence` in CheckMetadata is a CEILING (decided 2026-08-12) — a run can
     report at or below it, never above. See ../01-METHODOLOGY-AND-CHECKLISTS.md."""

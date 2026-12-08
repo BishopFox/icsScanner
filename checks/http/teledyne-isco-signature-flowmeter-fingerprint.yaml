@@ -1,0 +1,50 @@
+# Teledyne ISCO Signature flow meter -- benign unauthenticated web identity fingerprint.
+# A single read-only GET of the passcode-login page, which the device serves unauthenticated: the
+# Signature's embedded web server presents a distinctive passcode-login string. Firmware-confirmed
+# (teledyne/Signature Firmware 1.38.003 -> 4300V138.bin): the web root includes check_passcode.html
+# carrying "You must log in with a passcode to access this page." plus ISCO-Signature-specific pages
+# (adfm.html = Area/Velocity Doppler Flow Module, adjust_velocity.html, adjust_level.html).
+# Identity only; no credentials sent. disclosure_status: public.
+# Corroborating network trait (detection hint, not probed here): the Signature's proprietary protocol
+# listens on TCP/1700 alongside the web UI on :80.
+check_id: http-teledyne-isco-signature-flowmeter-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Teledyne ISCO"
+  product: "Signature flow meter (4300 series)"
+params:
+  path: "/check_passcode.html"
+  body_regex: "You must log in with a passcode to access this page"
+  success_status: 200
+  https: false
+  default_port: 80
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0846
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response from the Teledyne ISCO Signature flow meter passcode-login page carrying 'You must log in with a passcode to access this page.'"
+    patterns:
+      - context: response
+        regex: "You must log in with a passcode to access this page"
+  broad:
+    description: "Teledyne ISCO Signature flow-meter web UI -- the check_passcode page or ISCO-Signature page set (adfm/adjust_velocity)."
+    patterns:
+      - context: response
+        regex: "check_passcode\\.html|adfm\\.html"
+references:
+  - "Firmware-confirmed: teledyne/Signature Firmware 1.38.003 (1).zip -> 4300V138.bin, embedded web root (check_passcode.html, adfm/adjust_velocity/adjust_level). Teledyne sweep: lab-notes/teledyne-firmware-sweep-2026-11-21.md. Proprietary protocol TCP/1700."
+description: >
+  Benign unauthenticated web-identity fingerprint for the Teledyne ISCO Signature flow meter (WWS).
+  A single read-only GET /check_passcode.html returns the passcode-login page, served without
+  credentials, carrying the distinctive string "You must log in with a passcode to access this page."
+  A match (plus the ISCO-Signature page set) identifies the device as a Teledyne ISCO Signature flow
+  meter for inventory/CVE correlation. Its proprietary protocol additionally listens on TCP/1700.
+  disclosure_status: public; FINGERPRINT_ONLY.

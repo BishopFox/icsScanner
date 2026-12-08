@@ -1,0 +1,53 @@
+# Avocent Matrix High Performance KVM (DVII) -- benign TLS-certificate identity fingerprint.
+# A single TLS handshake and certificate read (no credentials, no exploitation). If the device
+# presents a certificate whose SubjectPublicKeyInfo (SPKI) matches the Avocent Matrix "global"
+# switch or manager certificate (self-signed CA, subject CN "Avocent Matrix High Performance KVM",
+# O=emerson), it is identified as an Avocent Matrix KVM switch/manager. The reference SPKIs were
+# computed from the switch-global-cert.pem and manager-global-cert.pem files in the vendor's
+# SWX-FL0225 firmware image. This check is identity only: it reads the served public certificate and
+# nothing else, so it is benign and carries disclosure_status: public.
+# CAVEAT: matches only when the unit serves the baked GLOBAL cert on the wire. If a unit presents a
+# per-unit runtime "in-use" cert (/etc/certs/switch-inuse-cert.pem) instead, the SPKI will differ and
+# this will report NOT_APPLICABLE -- the global-vs-in-use runtime behavior is unconfirmed (needs a live
+# switch/manager). A cert-subject-CN fingerprint would be more robust but needs a new executor.
+check_id: http-avocent-matrix-kvm-tls-cert-fingerprint
+protocol: https
+kind: native
+module: checks.http.native.tls_hardcoded_server_key
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Avocent / Emerson (Vertiv)"
+  product: "Avocent Matrix High Performance KVM (DVII) switch/manager"
+params:
+  default_port: 443
+  known_keys:
+    - label: "avocent-matrix-switch-global"
+      spki_sha256: "a7c302c2aeb35f2e493cacc33da57882c0579b97fb5bf53e6633b505451093d8"
+    - label: "avocent-matrix-manager-global"
+      spki_sha256: "63e894298072d4ba246dd63ae52ca31eb9dab67d40a1e8798de68dec4e44922c"
+detection_hints:
+  transport: tcp
+  app_protocol: tls
+  mitre_attack_id: T0846
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "TLS server presenting a certificate whose SubjectPublicKeyInfo matches the baked Avocent Matrix KVM global switch/manager cert -- identifies an Avocent Matrix High Performance KVM."
+    patterns:
+      - context: response
+        regex: "Avocent Matrix High Performance KVM"
+  broad:
+    description: "TLS certificate carrying the Avocent Matrix KVM product CN (O=emerson) -- Avocent Matrix KVM device-identification class."
+    patterns:
+      - context: response
+        regex: "Avocent Matrix High Performance KVM"
+references:
+  - "Avocent Matrix KVM firmware SWX-FL0225: /certs/switch-global-cert.pem and /certs/manager-global-cert.pem (SPKI-SHA256 values are in params.known_keys)."
+description: >
+  Benign TLS-certificate identity fingerprint for the Avocent Matrix High Performance KVM (DVII)
+  switch/manager. A single handshake + certificate read; if the presented cert's public key (SPKI)
+  matches the baked Avocent Matrix global switch or manager certificate, the device is identified as
+  an Avocent Matrix KVM. Identity only: it reads the served public certificate and nothing else.
+  Matches only when a unit serves the global cert on the wire (NOT_APPLICABLE for a per-unit in-use
+  cert). disclosure_status: public.
