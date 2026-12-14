@@ -52,10 +52,22 @@ from core.fingerprint import (
     parse_melsoft_frame,
     parse_ads_frame,
     parse_optommp_frame,
+    parse_xgt_frame,
+    parse_factorytalk_rna_frame,
+    parse_mxio_v3_frame,
+    parse_dlms_cosem_frame,
     lookup_bacnet_vendor,
     _fins_parse,
     _mms_parse_identify,
+    parse_dnp3_frame,
+    parse_snmp_frame,
+    parse_coap_frame,
+    parse_lwm2m_frame,
+    parse_amqp_frame,
+    parse_hsms_frame,
+    parse_mqttsn_frame,
 )
+from core.pcom_tcp import _BINARY_MAGIC as _PCOM_MAGIC
 
 _ETH_P_ALL = 0x0003
 _ETH_P_IP = 0x0800
@@ -68,6 +80,8 @@ _PNDCP_IDENT_RES = 0xFEFE   # DCP Identify response
 _PNDCP_HELLO = 0xFEFF       # DCP Hello (unsolicited, on device startup)
 _ETH_P_GOOSE = 0x88B8       # IEC 61850 GOOSE (L2 multicast)
 _ETH_P_SV = 0x88BA          # IEC 61850 Sampled Values (L2 multicast)
+_ETH_P_ETHERCAT = 0x88A4    # EtherCAT (L2 fieldbus, not IP-routable)
+_ETH_P_PTP = 0x88F7         # IEEE 1588 PTP over Ethernet (L2; power/utility and 802.1AS profiles)
 
 
 def _now() -> str:
@@ -285,8 +299,26 @@ def _bacnet_apdu(payload: bytes) -> Optional[bytes]:
 
 
 # ── per-protocol adapters: pkt dict -> FingerprintResult|None (identity sender = pkt['src_*']) ──
+# ENIP encapsulation commands (spec) — used to confirm a 44818/2222 frame is really EtherNet/IP before
+# tagging a host as an ENIP participant, so unrelated traffic to those ports doesn't false-tag.
+_ENIP_COMMANDS = {0x0000, 0x0004, 0x0063, 0x0064, 0x0065, 0x0066, 0x006F, 0x0070, 0x0072, 0x0073}
+
+
 def _pa_enip(pkt: dict) -> Optional[FingerprintResult]:
-    return parse_enip_list_identity(pkt["payload"])
+    data = pkt["payload"]
+    res = parse_enip_list_identity(data)
+    if res is not None:
+        return res            # a ListIdentity reply -> full device identity (vendor/model/revision)
+    # No parseable identity, but the host may still PARTICIPATE in EtherNet/IP as an originator /
+    # explicit-messaging endpoint (e.g. a commissioning tool that only sends ListIdentity requests and
+    # never answers — confirmed live for the Beijer/CREVIS BOOTP tool, AGENT-NOTES.md 2026-11-21). Tag
+    # that low-confidence as `enip-port` so the BOOTP+ENIP co-occurrence can catch an originate-only
+    # speaker. Gate on a valid ENIP encapsulation command so non-ENIP traffic to 44818/2222 is ignored.
+    if len(data) >= 24 and struct.unpack_from("<H", data, 0)[0] in _ENIP_COMMANDS:
+        return FingerprintResult(vendor="unknown", model="EtherNet/IP endpoint (no identity)",
+                                 confidence="low", method="enip_port_activity",
+                                 extra={"protocol": "enip-port"})
+    return None
 
 
 def _pa_modbus(pkt: dict) -> Optional[FingerprintResult]:
@@ -367,6 +399,22 @@ def _pa_ge_srtp(pkt: dict) -> Optional[FingerprintResult]:
     return res if res.confidence != "none" else None
 
 
+def _pa_xgt(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_xgt_frame(pkt["payload"])            # LS Electric XGT FEnet (TCP 2004), 'LSIS-XGT' magic
+
+
+def _pa_factorytalk_rna(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_factorytalk_rna_frame(pkt["payload"])  # Rockwell FactoryTalk Linx RNA (TCP 4241), 'rna\xF2'
+
+
+def _pa_mxio_v3(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_mxio_v3_frame(pkt["payload"])        # Moxa MXIO_V3 agent (TCP 10124), 'DAC?' magic + Modbus CRC
+
+
+def _pa_dlms(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_dlms_cosem_frame(pkt["payload"])     # DLMS/COSEM IEC 62056-47 WRAPPER (TCP 4059)
+
+
 def _pa_s7comm(pkt: dict) -> Optional[FingerprintResult]:
     res = parse_s7comm_frame(pkt["payload"])   # S7comm protocol presence (TPKT + COTP + 0x32)
     return res if res.confidence != "none" else None
@@ -409,7 +457,7 @@ def _pa_iec104(pkt: dict) -> Optional[FingerprintResult]:
 
 
 def _pa_melsoft(pkt: dict) -> Optional[FingerprintResult]:
-    return parse_melsoft_frame(pkt["payload"])   # MELSOFT 0x5700/0xD700 (TCP/UDP 5562) -> MELSEC PLC
+    return parse_melsoft_frame(pkt["payload"])   # MELSOFT 0x57../0xD7.. (5562 MELSEC-Q, 5007 iQ-R) -> MELSEC PLC
 
 
 def _pa_slmp(pkt: dict) -> Optional[FingerprintResult]:
@@ -795,6 +843,25 @@ def parse_goose_frame(frame: bytes) -> Optional[FingerprintResult]:
                              confidence="high", method="goose_passive", extra=extra)
 
 
+def parse_ethercat_frame(frame: bytes) -> Optional[FingerprintResult]:
+    """Parse an EtherCAT frame (EtherType 0x88A4). EtherCAT is an L2 fieldbus (not IP-routable), so this
+    is a passive-only signal, keyed by source MAC (a master, or a slave in the ring). After the Ethernet
+    header the 2-byte little-endian EtherCAT header is Length(11b) | reserved(1b) | Type(4b): Type 1 is
+    the standard EtherCAT-command (DLPDU) frame, 4 = network variables, 5 = mailbox. Confirms EtherCAT
+    process/mailbox traffic on the observed segment. Fail-closed on a malformed header or an inconsistent
+    datagram length."""
+    off = _l2_payload_off(frame)
+    if len(frame) < off + 2:
+        return None
+    hdr = struct.unpack_from("<H", frame, off)[0]
+    length = hdr & 0x07FF
+    ecat_type = (hdr >> 12) & 0x0F
+    if ecat_type not in (1, 4, 5) or length == 0 or length > len(frame) - off - 2:
+        return None
+    return FingerprintResult(vendor="unknown", model="EtherCAT node (0x88A4)", confidence="high",
+                             method="ethercat_l2", extra={"protocol": "ethercat", "ecat_type": ecat_type})
+
+
 def parse_profinet_dcp_frame(frame: bytes) -> Optional[FingerprintResult]:
     """Parse a PROFINET DCP frame (EtherType 0x8892) Identify-response / Hello -> station name, device
     type string, PNO vendor/device id, and IP. PROFINET-DCP is L2 (no routing); a passive SPAN catches
@@ -845,11 +912,487 @@ def parse_profinet_dcp_frame(frame: bytes) -> Optional[FingerprintResult]:
                              method="profinet_dcp_passive", extra={"protocol": "profinet_dcp", **out})
 
 
+# ── BOOTP (RFC 951) — legacy IP-assignment, distinguished from DHCP ──────────────────────────────────
+# A BOOTP *server* on a modern segment is itself notable, and a host that both serves BOOTP and speaks
+# EtherNet/IP is the remote-I/O commissioning-tool class (CREVIS / Beijer IOGuidePro / Unitronix BOOTP
+# server bundling the Pyramid Solutions NetStaX ESDK; see AGENT-NOTES.md 2026-11-21). The co-occurrence
+# correlation lives at the inventory layer and keys on a BOOTREPLY (role=server, op=2) + ENIP on one host
+# — NOT on a BOOTREQUEST, whose sender is the I/O device being commissioned (which also speaks ENIP and
+# would false-positive). We do NOT flag DHCP: DHCP rides the same wire format, so a frame carrying the
+# DHCP magic cookie AND a DHCP-Message-Type (option 53) is DHCP, not the BOOTP signal, and is dropped.
+# Reply wire quirks (vendor/`vend` area contents, which optional fields the tool fills) are surfaced in
+# `extra` for a capture to characterise; no byte-level reply-builder signature is asserted here yet.
+_BOOTP_MAGIC_COOKIE = b"\x63\x82\x53\x63"   # RFC 1497; present in DHCP and RFC1497-extended BOOTP
+
+
+def parse_bootp_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Parse a BOOTP (RFC 951) frame; return a FingerprintResult for a non-DHCP BOOTP frame, else None.
+
+    Returns None for DHCP (magic cookie + option 53 present), for malformed frames, and for non-Ethernet
+    hardware types. Attribution is left to the dispatcher (frame sender); `extra` carries role/op so the
+    inventory co-occurrence rule can require role=server."""
+    if len(payload) < 236:                               # BOOTP fixed header is 236 bytes
+        return None
+    op, htype, hlen = payload[0], payload[1], payload[2]
+    if op not in (1, 2) or htype != 1 or hlen != 6:      # BOOTREQUEST/REPLY over Ethernet (6-byte MAC)
+        return None
+    # DHCP discrimination: scan the options area for the magic cookie + a DHCP-Message-Type (opt 53).
+    is_dhcp = False
+    if len(payload) >= 240 and payload[236:240] == _BOOTP_MAGIC_COOKIE:
+        i = 240
+        while i < len(payload):
+            opt = payload[i]
+            if opt == 0xFF:                              # End
+                break
+            if opt == 0x00:                              # Pad
+                i += 1
+                continue
+            if i + 1 >= len(payload):
+                break
+            olen = payload[i + 1]
+            if opt == 53:                                # DHCP Message Type -> this is DHCP, not BOOTP
+                is_dhcp = True
+                break
+            i += 2 + olen
+    if is_dhcp:
+        return None
+    chaddr = payload[28:28 + hlen]
+    client_mac = ":".join(f"{b:02x}" for b in chaddr) if len(chaddr) == 6 else None
+    yiaddr = ".".join(str(b) for b in payload[16:20])    # assigned IP (meaningful in a reply)
+    siaddr = ".".join(str(b) for b in payload[20:24])    # next-server IP
+    role = "server" if op == 2 else "client"
+    model = "BOOTP server" if op == 2 else "BOOTP client (remote-I/O)"
+    # Surface the vendor-specific area head (post-cookie, or the raw `vend` field) for capture analysis.
+    vend = payload[240:256] if (len(payload) >= 240 and payload[236:240] == _BOOTP_MAGIC_COOKIE) else payload[236:252]
+    return FingerprintResult(
+        vendor="unknown", model=model, confidence="low", method="bootp_passive",
+        extra={"protocol": f"bootp-{role}", "role": role, "op": op,
+               "assigned_ip": yiaddr if op == 2 else None, "next_server": siaddr,
+               "client_mac": client_mac, "vend_head": vend.hex()},
+    )
+
+
+def _pa_bootp(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_bootp_frame(pkt["payload"])
+
+
 # Dispatch tables: a parser is a candidate when EITHER the src or dst port matches (identity can ride a
 # response from the server port or a broadcast). Each adapter self-validates and returns None if the
 # frame isn't its identity frame.
+def _pa_dnp3(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_dnp3_frame(pkt["payload"])   # DNP3 DLL sync+CRC -> outstation/master link addresses
+
+
+def _pa_snmp(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_snmp_frame(pkt["payload"])   # SNMP v1/v2c/v3 BER envelope -> version/community/PDU
+
+
+# ── Unitronics PCOM/TCP (Vision/Samba PLCs, TCP 20256) ──────────────────────────────────────────────
+def parse_pcom_tcp_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive Unitronics PCOM/TCP recognizer. A PCOM/TCP datagram is a 6-byte TCP header
+    (transaction_id[2], 0x66, 0x00, length[2]) followed by the binary PCOM payload, which opens with the
+    6-byte ASCII magic '/_OPLC'. Matching that magic at offset 6 (with the 0x66 marker at offset 2)
+    identifies a Unitronics PLC PCOM/TCP endpoint with near-zero false-positive risk; the PCOM opcode
+    byte sits at offset 18 (6-byte TCP header + 12-byte binary header). Water/WWS relevance: Unitronics
+    Vision PLCs were the targets of the 2023 water-utility intrusions."""
+    if len(payload) < 20:
+        return None
+    if payload[2] != 0x66 or payload[6:12] != _PCOM_MAGIC:
+        return None
+    return FingerprintResult(vendor="Unitronics", model="Vision/Samba PLC (PCOM/TCP)",
+                             confidence="high", method="pcom_tcp_passive",
+                             extra={"protocol": "pcom_tcp", "pcom_opcode": payload[18]})
+
+
+def _pa_pcom_tcp(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_pcom_tcp_frame(pkt["payload"])
+
+
+# ── Veeder-Root TLS-350/450 ATG serial-command port (TCP 10001) ─────────────────────────────────────
+_ATG_CMD_RE = re.compile(rb"^[\x01\x02][A-Z]\d{3,6}")       # SOH/STX + function letter + numeric code
+_ATG_ERR_SENTINEL = b"9999FF1B"                             # TLS "command rejected" sentinel
+
+
+def parse_atg_tls_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive Veeder-Root TLS-350/450 Automatic Tank Gauge recognizer (fuel/WWS). The TLS serial-command
+    protocol frames a request as <SOH>/<STX> + a function letter + a numeric code (e.g. \\x01I90200 =
+    system-version read); the console answers in display or computer format, the latter rejecting an
+    unknown command with the fixed '9999FF1B' sentinel. Because TCP 10001 is a shared serial-over-TCP
+    port, a bare command-grammar match is capped LOW; the explicit '9999FF1B' TLS sentinel is a definite
+    Veeder-Root marker (high). Identity only."""
+    if not payload:
+        return None
+    if _ATG_ERR_SENTINEL in payload or payload[:4] == b"9999":
+        return FingerprintResult(vendor="Veeder-Root", model="TLS ATG console",
+                                 confidence="high", method="atg_tls_passive_sentinel",
+                                 extra={"protocol": "atg_tls350", "atg_signal": "error_sentinel"})
+    if _ATG_CMD_RE.match(payload):
+        return FingerprintResult(vendor="Veeder-Root", model="TLS-350/450 ATG (serial-command port)",
+                                 confidence="low", method="atg_tls_passive_command",
+                                 extra={"protocol": "atg_tls350", "atg_signal": "command_grammar"})
+    return None
+
+
+def _pa_atg(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_atg_tls_frame(pkt["payload"])
+
+
+def _pa_coap(pkt: dict) -> Optional[FingerprintResult]:
+    # LwM2M is CoAP; try the LwM2M refinement first (registration POST /rd?ep= or oma.lwm2m links),
+    # fall back to the generic CoAP recognizer. Same specific-before-general pattern as _pa_102.
+    return parse_lwm2m_frame(pkt["payload"]) or parse_coap_frame(pkt["payload"])
+
+
+def _pa_amqp(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_amqp_frame(pkt["payload"])   # AMQP 'AMQP' header / 0-9-1 frame -> broker/client
+
+
+# ── Cisco Smart Install (SMI, TCP 4786) ─────────────────────────────────────────────────────────────
+def parse_cisco_smi_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive Cisco Smart Install (SMI) recognizer (TCP 4786). SMI messages are a series of 4-byte
+    big-endian fields; both the director/client probe and the 'client active' reply share the fixed tail
+    dword3=0x00000008, dword4=0x00000001, dword5=0x00000000, with dword0 a version/type marker in {1,4}.
+    That structural signature on the registered SMI port identifies an exposed Smart Install
+    client/director (the CVE-2018-0171 condition)."""
+    if len(payload) < 24:
+        return None
+    d = struct.unpack(">6I", payload[:24])
+    if d[0] not in (1, 4) or d[3] != 8 or d[4] != 1 or d[5] != 0:
+        return None
+    return FingerprintResult(vendor="Cisco Systems", model="Smart Install client/director",
+                             confidence="high", method="cisco_smi_passive",
+                             extra={"protocol": "cisco_smi", "smi_msgtype": d[0]})
+
+
+def _pa_cisco_smi(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_cisco_smi_frame(pkt["payload"])
+
+
+# ── AMX (Harman) ICSP (TCP 1319 ICSP / 1320 Secure ICSP) ────────────────────────────────────────────
+def parse_amx_icsp_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive AMX ICSP recognizer (TCP 1319 / 1320). The ICSP wire format is undocumented; the one
+    observed invariant is the leading 0x02 protocol-identifier byte an ICSP endpoint sends. Capped LOW
+    (registered port + 0x02 marker, no decoded exchange), matching the active probe's own confidence."""
+    if len(payload) < 1 or payload[0] != 0x02:
+        return None
+    return FingerprintResult(vendor="AMX", model="NetLinx/Modero (ICSP)", confidence="low",
+                             method="amx_icsp_passive",
+                             extra={"protocol": "amx_icsp", "banner_head_hex": payload[:8].hex()})
+
+
+def _pa_amx_icsp(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_amx_icsp_frame(pkt["payload"])
+
+
+def _pa_mqttsn(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_mqttsn_frame(pkt["payload"])   # MQTT-SN v1.2 Length/MsgType -> gateway/node
+
+
+# ── GE Ethernet Global Data (EGD, UDP 18246) ────────────────────────────────────────────────────────
+def parse_egd_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive GE EGD (Ethernet Global Data) recognizer — the producer/consumer UDP exchange on GE
+    Fanuc / Emerson PACSystems and Series 90 PLCs (UDP 18246). Layout and gate per the Wireshark EGD
+    dissector (packet-egd.c): a production datagram leads with type=0x0D (13) and version=0x01 (checked
+    big-endian as 0x0D01), a 32-byte header, and the ProducerID at offset 4 as a big-endian IPv4 (the
+    producing device's identity); the ExchangeID is the little-endian u32 at offset 8. EGD is a cyclic
+    producer broadcast with no identity request, so it is passive-only by nature."""
+    if len(payload) < 32 or payload[0:2] != b"\x0d\x01":
+        return None
+    try:
+        producer = _socket.inet_ntoa(payload[4:8])
+    except OSError:
+        return None
+    return FingerprintResult(vendor="GE", model="EGD producer (PACSystems / Series 90)",
+                             confidence="high", method="egd_passive",
+                             extra={"protocol": "egd", "egd_producer_id": producer,
+                                    "egd_exchange_id": int.from_bytes(payload[8:12], "little")})
+
+
+def _pa_egd(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_egd_frame(pkt["payload"])
+
+
+# ── Foundation Fieldbus HSE (FF-HSE / FDA, UDP 1089-1091 + 3622, TCP 1090) ───────────────────────────
+_FF_HSE_PROTO = {0x04: "FDA", 0x08: "SM", 0x0C: "FMS", 0x10: "LAN"}
+_FF_HSE_TYPE = {0: "request", 1: "response", 2: "error"}
+
+
+def parse_ff_hse_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive Foundation Fieldbus HSE (High Speed Ethernet) recognizer — the FDA (Field Device Access)
+    message carried on UDP 1089-1091/3622 and TCP 1090. Layout per the Wireshark FF dissector
+    (packet-ff.c/.h): a 12-byte FDA message header whose byte 2 (ProtocolAndType) packs the protocol in
+    the top 6 bits (FDA 0x04, SM 0x08, FMS 0x0C, LAN 0x10 under mask 0xFC) and the PDU type in the low 2
+    bits (request 0 / response 1 / error 2), with the total PDU length as the big-endian u32 at offset 8.
+    The constrained protocol/type nibble plus the length-consistency check (12 <= declared <= datagram,
+    matching the dissector's own UDP bound) is a fail-closed signature; protocol presence only, so low."""
+    if len(payload) < 12:
+        return None
+    proto, mtype = payload[2] & 0xFC, payload[2] & 0x03
+    if proto not in _FF_HSE_PROTO or mtype not in _FF_HSE_TYPE:
+        return None
+    pdu_len = int.from_bytes(payload[8:12], "big")
+    if pdu_len < 12 or pdu_len > len(payload):
+        return None
+    return FingerprintResult(vendor="unknown", model="Foundation Fieldbus HSE device (FDA)",
+                             confidence="low", method="ff_hse_passive",
+                             extra={"protocol": "ff_hse", "ff_hse_proto": _FF_HSE_PROTO[proto],
+                                    "ff_hse_type": _FF_HSE_TYPE[mtype]})
+
+
+def _pa_ff_hse(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_ff_hse_frame(pkt["payload"])
+
+
+# ── Triconex TriStation (Safety Instrumented System, UDP 1502) ──────────────────────────────────────
+# Layout + names from Nozomi's tricotools TriStation.lua (the TRITON/TRISIS analysis release). TCM
+# header: opcode(1)@0, channel(1)@1, TS-communication length LE u16 @2; when that length is non-zero a
+# TS block follows at offset 4 (direction@4, cid@5, command@6, sequence@7 ... CRC16 trailer), and the
+# whole frame is 4 + ts_len + 2. Naming the state-changing commands (Allocate program 55 / Start TS2
+# program download 59 / Run 20 / Halt 21) surfaces TRITON-style SIS engineering activity, not just
+# protocol presence. Curated command subset (full table is in the dissector); raw code kept otherwise.
+_TS_TCM_OPCODES = {
+    1: "CONNECT REQUEST", 2: "CONNECT REPLY", 3: "DISCONN REPLY", 4: "DISCONN REQUEST",
+    5: "COMMAND REPLY", 6: "PING", 7: "CONN LIMIT REACHED", 8: "NOT CONNECTED", 9: "MPS ARE DEAD",
+    10: "ACCESS DENIED", 11: "CONNECTION FAILED",
+}
+_TS_COMMANDS = {
+    0: "Start download all", 1: "Start download change", 2: "Update configuration",
+    3: "Upload configuration", 10: "End download all", 11: "End download change", 13: "Attach TRICON",
+    19: "Get CP status", 20: "Run program", 21: "Halt program", 22: "Pause program",
+    23: "Do single scan", 24: "Get chassis status", 54: "Get module versions", 55: "Allocate program",
+    56: "Allocate function", 59: "Start TS2 program download", 63: "Set program information",
+    64: "Get program information", 65: "Upload program", 66: "Upload function", 80: "Go to DOWNLOAD mode",
+    100: "Command rejected", 106: "TRICON attached", 108: "Get CP status response",
+    109: "Program is running", 110: "Program is halted", 119: "Get chassis status response",
+    151: "Get module versions response", 153: "Allocate program response",
+    162: "Upload program response", 163: "Upload function response",
+}
+
+
+def parse_tristation_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive Triconex TriStation recognizer (Schneider/Triconex Safety Instrumented System, UDP 1502).
+    See the comment above for the TCM/TS layout (Nozomi tricotools dissector). A TCM opcode in the known
+    set plus — when a TS block is present — the 4 + ts_len + 2 length-consistency is a fail-closed
+    signature; the TS command code at offset 6 is named. Validated against the malware_exec capture."""
+    if len(payload) < 6:
+        return None
+    opcode = payload[0]
+    if opcode not in _TS_TCM_OPCODES:
+        return None
+    ts_len = int.from_bytes(payload[2:4], "little")
+    extra = {"protocol": "tristation", "tristation_opcode": _TS_TCM_OPCODES[opcode]}
+    model = "Triconex safety controller (TriStation)"
+    if ts_len == 0:
+        if len(payload) > 64:                     # TCM control frames are small; reject large ts_len=0
+            return None
+        return FingerprintResult(vendor="Schneider Electric (Triconex)", model=model,
+                                 confidence="low", method="tristation_passive", extra=extra)
+    if 4 + ts_len + 2 != len(payload) or len(payload) < 4 + 8:    # TS block + CRC16 length-consistency
+        return None
+    cmd = payload[6]
+    extra["tristation_command_code"] = f"0x{cmd:02x}"
+    extra["tristation_command"] = _TS_COMMANDS.get(cmd, f"command {cmd}")
+    extra["tristation_seq"] = payload[7]
+    return FingerprintResult(vendor="Schneider Electric (Triconex)", model=model,
+                             confidence="high", method="tristation_passive", extra=extra)
+
+
+def _pa_tristation(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_tristation_frame(pkt["payload"])
+
+
+# ── Siemens RuggedCom RCDP (IEEE 802.3 LLC/SNAP L2 autodiscovery) ────────────────────────────────────
+# SNAP header AA AA 03 + OUI 00:0a:dc (RuggedCom) + PID 0x01e6, per Nozomi's siemens_ruggedcom.lua. The
+# RCDP payload (after the 8-byte LLC/SNAP header) begins with a big-endian u16 information length and a
+# 1-byte sequence number at offset 4. The device fields (serial/boot/OS/order code) ride in a
+# separator-delimited body that is encrypted in the available capture, so only protocol presence + the
+# cleartext header is asserted. The 8-byte SNAP magic is specific, so confidence is high.
+_RCDP_SNAP = b"\xaa\xaa\x03\x00\x0a\xdc\x01\xe6"
+
+
+def parse_ruggedcom_rcdp_frame(frame: bytes) -> Optional[FingerprintResult]:
+    """Siemens RuggedCom RCDP from an IEEE 802.3 LLC/SNAP frame (OUI 00:0a:dc, PID 0x01e6). Handles an
+    optional single 802.1Q tag. Returns protocol presence + the cleartext RCDP header. Validated against
+    the Nozomi ruggedcom_autodiscovery.pcap."""
+    if not frame or len(frame) < 22:
+        return None
+    snap_at = 18 if frame[12:14] == b"\x81\x00" else 14    # skip one VLAN tag; +2 past the 802.3 length
+    if frame[snap_at:snap_at + 8] != _RCDP_SNAP:
+        return None
+    payload = frame[snap_at + 8:]
+    extra = {"protocol": "ruggedcom_rcdp"}
+    if len(payload) >= 5:
+        extra["rcdp_info_length"] = int.from_bytes(payload[0:2], "big")
+        extra["rcdp_sequence"] = payload[4]
+    return FingerprintResult(vendor="Siemens", model="Siemens RuggedCom device (RCDP autodiscovery)",
+                             confidence="high", method="ruggedcom_rcdp_passive", extra=extra)
+
+
+# ── PTP / IEEE 1588 (precision time: C37.238 power profile, 61850-9-3, 802.1AS) ───────────
+_PTP_MSGTYPES = {
+    0x0: "Sync", 0x1: "Delay_Req", 0x2: "Pdelay_Req", 0x3: "Pdelay_Resp",
+    0x8: "Follow_Up", 0x9: "Delay_Resp", 0xA: "Pdelay_Resp_Follow_Up",
+    0xB: "Announce", 0xC: "Signaling", 0xD: "Management",
+}
+_PTP_TIMESOURCE = {
+    0x10: "atomic clock", 0x20: "GPS", 0x30: "terrestrial radio", 0x40: "PTP",
+    0x50: "NTP", 0x60: "hand set", 0x90: "other", 0xA0: "internal oscillator",
+}
+
+
+def _ptp_clockid_to_mac(cid: bytes) -> Optional[str]:
+    """A PTP clockIdentity is commonly an EUI-64 derived from the device MAC (MAC[0:3] + FF:FE +
+    MAC[3:6]). Recover the MAC when that pattern is present, for an OUI vendor lookup."""
+    if len(cid) == 8 and cid[3] == 0xFF and cid[4] == 0xFE:
+        return ":".join(f"{b:02x}" for b in (cid[0], cid[1], cid[2], cid[5], cid[6], cid[7]))
+    return None
+
+
+def parse_ptp_message(data: bytes) -> Optional[FingerprintResult]:
+    """Parse an IEEE 1588 PTP message (common header + body) -> timing-node identity. Transport-agnostic:
+    the same 34-byte common header is used over L2 (EtherType 0x88F7, power/utility and 802.1AS profiles)
+    and over UDP (319 event / 320 general). An Announce (messageType 0xB) carries the grandmaster
+    identity, clockClass, priority and timeSource -- the zero-transmit fingerprint of a substation or
+    industrial time master; other message types confirm a PTP clock on the segment. Big-endian;
+    fail-closed on a short or self-inconsistent header. Grounded in IEEE 1588-2008 Clause 13."""
+    if len(data) < 34:
+        return None
+    msgtype = data[0] & 0x0F
+    version = data[1] & 0x0F
+    if version != 2 or msgtype not in _PTP_MSGTYPES:
+        return None
+    msg_len = (data[2] << 8) | data[3]
+    if msg_len < 34 or msg_len > 1500:                       # header self-consistency (sane upper bound)
+        return None
+    clock_id = data[20:28]
+    extra = {"protocol": "ptp", "ptp_message_type": _PTP_MSGTYPES[msgtype],
+             "ptp_domain": data[4], "clock_identity": clock_id.hex()}
+    mac = _ptp_clockid_to_mac(clock_id)
+    if mac:
+        extra["source_mac_from_clock_id"] = mac
+    vendor = _oui_vendor(mac) if mac else "unknown"
+    model = "PTP clock (IEEE 1588)"
+    if msgtype == 0xB and len(data) >= 64:                   # Announce body carries grandmaster identity
+        gm_identity = data[53:61]
+        steps_removed = (data[61] << 8) | data[62]
+        extra.update({
+            "grandmaster_identity": gm_identity.hex(),
+            "grandmaster_clock_class": data[48],
+            "grandmaster_priority1": data[47],
+            "grandmaster_priority2": data[52],
+            "steps_removed": steps_removed,
+            "time_source": _PTP_TIMESOURCE.get(data[63], f"0x{data[63]:02x}"),
+        })
+        gm_mac = _ptp_clockid_to_mac(gm_identity)
+        if gm_mac:
+            extra["grandmaster_mac"] = gm_mac
+            if vendor == "unknown":
+                vendor = _oui_vendor(gm_mac)
+        model = ("PTP grandmaster (Announce)" if steps_removed == 0
+                 else "PTP boundary/transparent clock (Announce)")
+    return FingerprintResult(vendor=vendor, model=model, confidence="high",
+                             method="ptp_passive", extra=extra)
+
+
+# ── OPC UA PubSub (UADP NetworkMessage over UDP, broker-less multicast) ───────────────────
+_UADP_PID_SIZES = {0: 1, 1: 2, 2: 4, 3: 8}       # ExtendedFlags1 bits 0-2: Byte/UInt16/UInt32/UInt64
+
+
+def parse_opcua_pubsub(payload: bytes) -> Optional[FingerprintResult]:
+    """Parse an OPC UA PubSub UADP NetworkMessage header (broker-less UDP multicast) -> publisher id and
+    writer-group / dataset-writer ids. The zero-transmit discovery signal for OPC UA PubSub publishers,
+    distinct from the OPC UA client/server probe on TCP 4840. Flag-driven, little-endian header per OPC
+    10000-14 Clause 7.2.4; walked defensively and fail-closed at any truncation. Only unencrypted header
+    identity fields are read -- payload and security are not decoded. Requires at least one identity
+    field to be present, so an empty/headerless NetworkMessage does not match."""
+    if len(payload) < 2:
+        return None
+    b0 = payload[0]
+    if (b0 & 0x0F) != 1:                                     # UADPVersion (this spec version is 1)
+        return None
+    pid_enabled = bool(b0 & 0x10)
+    grouphdr_enabled = bool(b0 & 0x20)
+    payloadhdr_enabled = bool(b0 & 0x40)
+    off = 1
+    pid_type, dsclass_enabled, ext2_enabled = 0, False, False
+    if b0 & 0x80:                                            # ExtendedFlags1 present
+        ef1 = payload[off]; off += 1
+        pid_type = ef1 & 0x07
+        dsclass_enabled = bool(ef1 & 0x08)
+        ext2_enabled = bool(ef1 & 0x80)
+    if ext2_enabled:                                         # ExtendedFlags2 (type/chunk) -- skip 1 byte
+        if off >= len(payload):
+            return None
+        off += 1
+    extra = {"protocol": "opcua_pubsub", "uadp_version": 1}
+    if pid_enabled:
+        if pid_type == 4:                                    # String: Int32 LE length prefix
+            if off + 4 > len(payload):
+                return None
+            slen = int.from_bytes(payload[off:off + 4], "little", signed=True); off += 4
+            if slen < 0 or slen > 256 or off + slen > len(payload):
+                return None
+            extra["publisher_id"] = payload[off:off + slen].decode("latin-1", "replace").strip()
+            off += slen
+        else:
+            sz = _UADP_PID_SIZES.get(pid_type)
+            if sz is None or off + sz > len(payload):
+                return None
+            extra["publisher_id"] = str(int.from_bytes(payload[off:off + sz], "little")); off += sz
+    if dsclass_enabled:                                      # DataSetClassId: 16-byte GUID -- skip
+        if off + 16 > len(payload):
+            return None
+        off += 16
+    if grouphdr_enabled:
+        if off >= len(payload):
+            return None
+        gflags = payload[off]; off += 1
+        if gflags & 0x01:                                    # WriterGroupId UInt16
+            if off + 2 > len(payload):
+                return None
+            extra["writer_group_id"] = int.from_bytes(payload[off:off + 2], "little"); off += 2
+        if gflags & 0x02:                                    # GroupVersion UInt32
+            off += 4
+        if gflags & 0x04:                                    # NetworkMessageNumber UInt16
+            off += 2
+        if gflags & 0x08:                                    # SequenceNumber UInt16
+            off += 2
+        if off > len(payload):
+            return None
+    if payloadhdr_enabled and off < len(payload):            # DataSetMessage payload header
+        count = payload[off]; off += 1
+        if 1 <= count <= 64 and off + 2 * count <= len(payload):
+            extra["dataset_writer_ids"] = [int.from_bytes(payload[off + 2 * i:off + 2 * i + 2], "little")
+                                           for i in range(count)]
+    if not ({"publisher_id", "writer_group_id", "dataset_writer_ids"} & set(extra)):
+        return None
+    pub = extra.get("publisher_id")
+    model = f"OPC UA PubSub publisher (id {pub})" if pub else "OPC UA PubSub publisher (UADP)"
+    return FingerprintResult(vendor="unknown", model=model, confidence="high",
+                             method="opcua_pubsub_passive", extra=extra)
+
+
+def _pa_ptp(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_ptp_message(pkt["payload"])
+
+
+def _pa_opcua_pubsub(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_opcua_pubsub(pkt["payload"])
+
+
+def _pa_5000_tcp(pkt: dict) -> Optional[FingerprintResult]:
+    """TCP 5000 is shared by MELSEC SLMP and HSMS (SEMI E37). Try SLMP first (it fails closed on its
+    subheader), then HSMS — the two frame shapes do not cross-match."""
+    r = parse_slmp_frame(pkt["payload"])          # returns a FingerprintResult (confidence 'none' on miss)
+    if r is not None and r.confidence != "none":
+        return r
+    return parse_hsms_frame(pkt["payload"])
+
+
 _UDP_PORT_PARSERS: dict[int, Callable] = {
     44818: _pa_enip, 2222: _pa_enip,
+    67: _pa_bootp, 68: _pa_bootp,                       # BOOTP server/client (non-DHCP); co-occ w/ ENIP
+
     47808: _pa_bacnet,
     3671: _pa_knxnet,
     9600: _pa_fins,
@@ -863,10 +1406,20 @@ _UDP_PORT_PARSERS: dict[int, Callable] = {
     1628: _pa_lonworks_ip, 1629: _pa_lonworks_ip,
     61450: _pa_cclink_ie_fb, 61451: _pa_cclink_ie_fb,
     5000: _pa_slmp, 5062: _pa_slmp,
-    5562: _pa_melsoft,
+    5562: _pa_melsoft, 5007: _pa_melsoft,                  # MELSOFT: 5562 MELSEC-Q, 5007 iQ-R/iQ-F
     48899: _pa_ads,
     2001: _pa_optommp,
     41794: _pa_crestron_udp,                            # Crestron UDP device-info response (model/fw/MAC)
+    161: _pa_snmp, 162: _pa_snmp,                        # SNMP agent (161) / trap (162) — near-universal on managed ICS gear
+    20000: _pa_dnp3,                                     # DNP3/UDP (water/WWS)
+    5683: _pa_coap,                                      # CoAP (RFC 7252) IoT endpoint
+    18246: _pa_egd,                                      # GE EGD producer (PACSystems / Series 90)
+    1884: _pa_mqttsn,                                    # MQTT-SN gateway/node
+    1502: _pa_tristation,                                # Triconex TriStation (SIS) — TRITON target
+    1089: _pa_ff_hse, 1090: _pa_ff_hse,                  # Foundation Fieldbus HSE (FDA) — UDP range
+    1091: _pa_ff_hse, 3622: _pa_ff_hse,
+    319: _pa_ptp, 320: _pa_ptp,                          # PTP/IEEE 1588 over UDP (event/general)
+    4840: _pa_opcua_pubsub,                              # OPC UA PubSub UADP over UDP (distinct from TCP 4840)
 }
 _TCP_PORT_PARSERS: dict[int, Callable] = {
     44818: _pa_enip,
@@ -876,13 +1429,17 @@ _TCP_PORT_PARSERS: dict[int, Callable] = {
     1911: _pa_fox,
     4712: _pa_c37118,
     18245: _pa_ge_srtp,
+    2004: _pa_xgt,                                 # LS Electric XGT FEnet dedicated
+    4241: _pa_factorytalk_rna,                     # Rockwell FactoryTalk Linx RNA
+    10124: _pa_mxio_v3,                            # Moxa MXIO_V3 agent (ioLogik 2500)
+    4059: _pa_dlms,                                # DLMS/COSEM WRAPPER (smart metering, IEC 62056)
     20547: _pa_proconos,
     1962: _pa_pcworx,
     5094: _pa_hartip,
     789: _pa_crimson,
     2404: _pa_iec104,
-    5000: _pa_slmp, 5062: _pa_slmp,
-    5562: _pa_melsoft,
+    5000: _pa_5000_tcp, 5062: _pa_slmp,            # 5000 shared SLMP/HSMS (SEMI E37) -> try both; 5062 SLMP only
+    5562: _pa_melsoft, 5007: _pa_melsoft,                  # MELSOFT: 5562 MELSEC-Q, 5007 iQ-R/iQ-F (Nozomi)
     48898: _pa_ads,
     2001: _pa_optommp,
     4000: _pa_roc_plus,
@@ -890,6 +1447,13 @@ _TCP_PORT_PARSERS: dict[int, Callable] = {
     1628: _pa_lonworks_ip,
     41794: _pa_crestron,
     4840: _pa_opcua,
+    20000: _pa_dnp3,                               # DNP3/TCP (water/WWS)
+    20256: _pa_pcom_tcp,                            # Unitronics PCOM/TCP (Vision/Samba PLCs; 2023 water attacks)
+    10001: _pa_atg,                                # Veeder-Root TLS-350/450 ATG serial-command port (fuel/WWS)
+    5672: _pa_amqp,                                # AMQP broker/client
+    4786: _pa_cisco_smi,                           # Cisco Smart Install (CVE-2018-0171 exposure)
+    1090: _pa_ff_hse,                              # Foundation Fieldbus HSE (FDA) — TCP FMS
+    1319: _pa_amx_icsp, 1320: _pa_amx_icsp,        # AMX ICSP / Secure ICSP (NetLinx/Modero)
     47808: _pa_bacnet_sc, 47809: _pa_bacnet_sc,   # BACnet/SC default/common ports (port-configurable)
     443: _pa_tls, 4843: _pa_tls,                   # TLS handshake metadata (BACnet/SC hub, OPC-UA-over-TLS)
 }
@@ -921,6 +1485,16 @@ def dispatch(pkt: dict) -> Optional[tuple]:
     if pkt.get("ethertype") == _ETH_P_SV:                     # IEC 61850 Sampled Values publisher (L2)
         res = parse_sv_frame(pkt["frame"])
         return (res, "iec61850_sv", None, pkt.get("src_mac")) if res else None
+    if pkt.get("ethertype") == _ETH_P_ETHERCAT:               # EtherCAT process/mailbox traffic (L2)
+        res = parse_ethercat_frame(pkt["frame"])
+        return (res, "ethercat", None, pkt.get("src_mac")) if res else None
+    if pkt.get("ethertype") == _ETH_P_PTP:                    # IEEE 1588 PTP over L2 (power/utility profile)
+        frame = pkt.get("frame") or b""
+        res = parse_ptp_message(frame[_l2_payload_off(frame):]) if len(frame) >= 14 else None
+        return (res, "ptp", None, pkt.get("src_mac")) if res else None
+    if pkt.get("ethertype", 0) < 0x0600:                      # IEEE 802.3 (length field) -> RuggedCom RCDP
+        res = parse_ruggedcom_rcdp_frame(pkt.get("frame") or b"")
+        return (res, "ruggedcom_rcdp", None, pkt.get("src_mac")) if res else None
     table = _UDP_PORT_PARSERS if pkt.get("l4") == "udp" else (_TCP_PORT_PARSERS if pkt.get("l4") == "tcp" else {})
     if not table or not pkt.get("payload"):
         return None
@@ -953,13 +1527,16 @@ def _oui_vendor(mac: Optional[str]) -> str:
 def run_passive(pcap: Optional[str] = None, iface: Optional[str] = None,
                 window: float = 60.0, frames: Optional[Iterable[bytes]] = None,
                 matchers: Optional[dict] = None, detections_out: Optional[list] = None,
-                on_progress: Optional[Callable] = None, progress_interval: float = 1.0) -> list:
+                on_progress: Optional[Callable] = None, progress_interval: float = 1.0,
+                should_continue: Optional[Callable] = None) -> list:
     """Capture (offline pcap OR live SPAN/TAP OR a supplied frame iterable), dissect passively, and
     return a per-host DiscoveredDevice inventory. Transmits nothing. One of pcap/iface/frames selects
     the source; `window` bounds a live capture (seconds). When `matchers` (from
     core.detect_match.build_matchers) and `detections_out` are both given, each packet's payload is
     also tested against the check corpus' detection_hints and matches are appended to detections_out —
-    the native Observed-Activity path, still zero-transmit."""
+    the native Observed-Activity path, still zero-transmit. `should_continue`, if given, is polled once
+    per frame; when it returns False the capture stops early and the inventory gathered so far is
+    returned (cooperative cancellation for a long offline pcap or an open-ended live capture)."""
     reset_tls_flows()   # fresh TLS reassembly state per run
     # (ts, frame) source: real packet time for a pcap, capture time live, None for a frame iterable.
     if frames is not None:
@@ -981,6 +1558,8 @@ def run_passive(pcap: Optional[str] = None, iface: Optional[str] = None,
     inventory: dict = {}
     last_progress = time.time()
     for ts, frame in timed:
+        if should_continue is not None and not should_continue():
+            break   # cooperative cancellation — return the partial inventory gathered so far
         pkt = decap(frame)
         if pkt is None:
             continue
@@ -1050,7 +1629,7 @@ def _proto_label(proto) -> str:
     return {44818: "enip", 2222: "enip", 47808: "bacnet", 9600: "fins", 502: "modbus",
             102: "mms", 1911: "fox", 1740: "codesys_v3", 1741: "codesys_v3",
             1742: "codesys_v3", 1743: "codesys_v3", 4712: "c37118", 4713: "c37118",
-            18245: "ge_srtp"}.get(proto, str(proto))
+            18245: "ge_srtp", 2004: "xgt", 4241: "factorytalk_rna"}.get(proto, str(proto))
 
 
 # ─────────────────────────── hybrid: ingest ICSNPP / Zeek logs ───────────────────────────
@@ -1547,6 +2126,43 @@ def correlate_cves(devices: list, registry=None) -> list:
     return findings
 
 
+def annotate_bootp_enip_cooccurrence(devices: list) -> list:
+    """Flag the remote-I/O commissioning-tool asset class: a host that BOTH serves BOOTP (sent a
+    BOOTREPLY, role=server) AND speaks EtherNet/IP. That co-occurrence is the CREVIS / Beijer IOGuidePro /
+    Unitronix BOOTP-server-plus-NetStaX-ESDK class (AGENT-NOTES.md 2026-11-21). Zero packets — a pure
+    inventory heuristic over an already-built device list.
+
+    This is a CLASS heuristic, NOT a confirmed NetStaX identity and NOT a CVE assertion. BOOTP-server +
+    ENIP on one host is strong for this tool class but does not by itself prove the Pyramid Solutions
+    stack, so it annotates `dev.extra['asset_class']` and emits a LOW-confidence finding whose remediation
+    is an active EtherNet/IP ListIdentity probe to read the NetStaX Revision and version-gate
+    CVE-2026-78012 (fixed 5.6.1). It keys on role=server: a BOOTREQUEST sender is the I/O device being
+    commissioned, which also speaks ENIP and would false-positive. If a ListIdentity reply was already
+    captured passively, `dev.extra['firmware']` holds the Revision — surfaced in the note, but the CVE is
+    still left to the version-gated active candidate (and the scanner-vs-adapter role caveat in the note)."""
+    findings: list = []
+    for dev in devices:
+        protos = dev.extra.get("protocols") or []
+        # ENIP side accepts a confirmed identity reply (`enip`) OR originate-only port participation
+        # (`enip-port`) — the commissioning tool is originate-only, so it never answers ListIdentity.
+        if "bootp-server" not in protos or not ({"enip", "enip-port"} & set(protos)):
+            continue
+        dev.extra["asset_class"] = ("remote-I/O commissioning tool (BOOTP server + EtherNet/IP; "
+                                    "CREVIS/Beijer/Unitronix + Pyramid Solutions NetStaX ESDK class)")
+        rev = dev.extra.get("firmware")
+        note = ("host serves BOOTP and speaks EtherNet/IP; run an active ListIdentity probe to confirm "
+                "NetStaX ESDK and read Revision for the CVE-2026-78012 version-gate (<5.6.1)")
+        if rev and rev not in ("", "unknown"):
+            note += f"; a ListIdentity Revision was already seen passively: {rev}"
+        findings.append({
+            "ip": dev.ip, "vendor": dev.vendor, "model": dev.extra.get("model"),
+            "cve_id": None, "candidate": "bootp-enip-commissioning-tool-cooccurrence",
+            "scope": "cooccurrence", "version_confirmed": False, "disclosure_status": None,
+            "method": "passive_cooccurrence", "note": note,
+        })
+    return findings
+
+
 def findings_to_results(findings: list, devices: Optional[list] = None) -> list:
     """Convert passive CVE findings into FINGERPRINT_ONLY CheckResult objects so they render through the
     SAME findings report as active scan findings (core/reporter.py:build_summary reads any record with a
@@ -1596,6 +2212,7 @@ def findings_to_results(findings: list, devices: Optional[list] = None) -> list:
 _LABEL_PORT = {
     "enip": 44818, "bacnet": 47808, "fins": 9600, "modbus": 502, "mms": 102,
     "s7comm": 102, "fox": 1911, "codesys_v3": 1740, "c37118": 4712, "ge_srtp": 18245,
+    "xgt": 2004, "factorytalk_rna": 4241, "lwm2m": 5683, "mxio_v3": 10124, "dlms": 4059,
 }
 
 

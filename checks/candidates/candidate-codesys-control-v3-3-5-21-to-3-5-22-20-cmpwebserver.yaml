@@ -1,0 +1,31 @@
+# CVE-correlation candidate (NOT executable). Surfaces when a CODESYS Control V3 runtime is fingerprinted
+# (vendor "CODESYS") AND its version is in the band 3.5.21.0 <= v < 3.5.22.20. CERT@VDE advisory
+# VDE-2026-057 / CVE-2026-8047 is an UNAUTHENTICATED denial of service in the CmpWebServer component (a
+# crafted HTTP request causes a size-limited out-of-bounds write and crash). Per the advisory, only the
+# 3.5.21.0..3.5.22.19 range of V3 is listed as affected (fixed 3.5.22.20) -- do NOT extrapolate to older
+# builds, hence the lower bound. V4 SL is fixed 4.21.0.0 (affected from 4.15.0.0), a separate range.
+# Published per CERT@VDE; ships. Version-gated exposure correlation, not an active exploit check.
+
+check_id: candidate-codesys-control-v3-3-5-21-to-3-5-22-20-cmpwebserver
+protocol: codesys
+cve_id: CVE-2026-8047
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H (7.5 HIGH)"
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "CODESYS"
+  version:
+    min: "3.5.21.0"
+    fixed: "3.5.22.20"
+advisory_url: "https://certvde.com/en/advisories/VDE-2026-057"
+references:
+  - "https://nvd.nist.gov/vuln/detail/CVE-2026-8047"
+  - "https://certvde.com/en/advisories/VDE-2026-057"
+  - "CODESYS Control V3 3.5.21.0 <= v < 3.5.22.20 (VDE-2026-057): CVE-2026-8047, unauthenticated DoS in CmpWebServer (crafted HTTP request -> size-limited OOB write -> crash); CVSS 8.7 (4.0) / 7.5 (3.1). V4 SL fixed 4.21.0.0."
+description: >
+  A CODESYS Control V3 runtime in the range 3.5.21.0 to below 3.5.22.20 was fingerprinted. Such runtimes
+  are affected by CVE-2026-8047 (VDE-2026-057), an unauthenticated denial-of-service crash in the
+  CmpWebServer component reachable by a crafted HTTP request. The advisory lists a lower affected bound of
+  3.5.21.0, so this candidate uses a band rather than an open-ended "below" gate. Surfaced by the CODESYS
+  fingerprint when the OPC UA ProductUri version parses into the band. Fingerprint and version exposure
+  correlation, not an active exploit; confirm the build and whether the web server is enabled.

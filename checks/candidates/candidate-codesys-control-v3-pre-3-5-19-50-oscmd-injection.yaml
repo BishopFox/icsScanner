@@ -1,0 +1,29 @@
+# CVE-correlation candidate (NOT executable). Surfaces when a CODESYS Control V3 runtime is fingerprinted
+# (vendor "CODESYS") AND its version is below 3.5.19.50. CVE-2023-6357 (CERT@VDE VDE-2023-066): a
+# low-privileged remote attacker injects additional OS commands via the file-system libraries, which can
+# give full control of the device. Primarily affects CODESYS Control on Linux/QNX. NVD-ANALYZED CPE range:
+# V3 < 3.5.19.50 (V4 SL < 4.11.0.0, separate range). CVSS 3.1 8.8. Published; ships. Version-gated
+# exposure correlation, not an active exploit check.
+
+check_id: candidate-codesys-control-v3-pre-3-5-19-50-oscmd-injection
+protocol: codesys
+cve_id: CVE-2023-6357
+severity: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H (8.8 HIGH)"
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "CODESYS"
+  version:
+    fixed: "3.5.19.50"
+advisory_url: "https://nvd.nist.gov/vuln/detail/CVE-2023-6357"
+references:
+  - "https://nvd.nist.gov/vuln/detail/CVE-2023-6357"
+  - "https://certvde.com/en/advisories/VDE-2023-066"
+  - "CODESYS Control V3 < 3.5.19.50 (NVD-analyzed CPE): CVE-2023-6357, low-privileged remote OS command injection via file-system libraries -> potential full device control; CVSS 3.1 8.8 AV:N/AC:L/PR:L/UI:N/C:H/I:H/A:H. Linux/QNX runtimes. V4 SL < 4.11.0.0."
+description: >
+  A CODESYS Control V3 runtime below 3.5.19.50 was fingerprinted. Such runtimes are affected by
+  CVE-2023-6357: a low-privileged remote attacker can inject additional operating-system commands through
+  the file-system libraries, which can yield full control of the device (primarily the Linux/QNX
+  runtimes). The version gate is from the NVD-analyzed CPE record. Surfaced by the CODESYS fingerprint when
+  the OPC UA ProductUri version parses below 3.5.19.50. Fingerprint and version exposure correlation, not
+  an active exploit; confirm the runtime build and platform.

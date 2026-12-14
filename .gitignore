@@ -56,3 +56,7 @@ lab-notes/*.csv.bak-*
 # bundled exploitability feed (public FIRST EPSS, refreshed via scripts/build_exploit_intel.sh)
 !core/data/epss.csv
 dist/
+
+# raw hash/crack working files — never commit (secret-bearing)
+lab-notes/*-shadow-for-crack.txt
+lab-notes/*shadow*.txt

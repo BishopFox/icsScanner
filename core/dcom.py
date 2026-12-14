@@ -149,7 +149,7 @@ def probe_dcom_serveralive2(host: str, port: int = 135, timeout: float = 5.0) ->
         return FingerprintResult(confidence="none", method="dcom_no_response")
     if resp[2] == 3:  # a fault still proves a DCOM host answered our ServerAlive2
         return FingerprintResult(vendor="unknown", model="Windows DCOM/MS-RPC host",
-                                 confidence="medium", method="dcom_serveralive2_fault",
+                                 confidence="low", method="dcom_serveralive2_fault",
                                  extra={"protocol": "dcom", "port": port, "dcom": True})
     bindings = _extract_utf16_bindings(resp[24:])
     return FingerprintResult(
@@ -202,6 +202,6 @@ def probe_dcom_opc_epm(host: str, port: int = 135, timeout: float = 5.0) -> Fing
     if found_uuids:
         return FingerprintResult(
             vendor="unknown", model="Windows DCOM/MS-RPC host (no OPC interfaces registered)",
-            confidence="medium", method="dcom_epm_no_opc",
+            confidence="low", method="dcom_epm_no_opc",
             extra={"protocol": "dcom", "port": port, "registered_interfaces": len(found_uuids)})
     return FingerprintResult(confidence="none", method="dcom_epm_empty")

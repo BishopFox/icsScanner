@@ -1,0 +1,30 @@
+# CVE-correlation candidate (NOT executable). Surfaces when a CODESYS Control V3 runtime is fingerprinted
+# (vendor "CODESYS") AND its version is below 3.5.19.20. CERT@VDE advisory VDE-2023-019 covers 15 CVEs
+# (CVE-2023-37545 through CVE-2023-37559) in the CmpApp / CmpAppBP / CmpAppForce components of the
+# CODESYS Control V3 runtime: mostly authenticated denial-of-service, plus CVE-2023-37551 (authenticated
+# download of arbitrary file extensions to the controller, CWE-552, integrity impact). Fixed in 3.5.19.20
+# (V3). Published CODESYS GmbH / CERT@VDE CVEs, so this ships. Note: V4 SL products are fixed in 4.10.0.0,
+# a separate range not covered here. Version-gated exposure correlation, not an active exploit check.
+
+check_id: candidate-codesys-control-v3-pre-3-5-19-20-cmpapp-batch
+protocol: codesys
+cve_id: CVE-2023-37551
+severity: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:H/A:N (6.5 MEDIUM)"
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "CODESYS"
+  version:
+    fixed: "3.5.19.20"
+advisory_url: "https://certvde.com/en/advisories/VDE-2023-019"
+references:
+  - "https://nvd.nist.gov/vuln/detail/CVE-2023-37551"
+  - "https://certvde.com/en/advisories/VDE-2023-019"
+  - "CODESYS Control V3 < 3.5.19.20 (VDE-2023-019): CVE-2023-37545..37550 + 37552..37559 (CmpApp/CmpAppBP/CmpAppForce authenticated DoS, several CVSS 6.5) and CVE-2023-37551 (authenticated arbitrary-file-extension download to controller, CWE-552, integrity). V4 SL fixed 4.10.0.0."
+description: >
+  A CODESYS Control V3 runtime below 3.5.19.20 was fingerprinted. Such runtimes are affected by the
+  VDE-2023-019 batch (15 CVEs) in the CmpApp / CmpAppBP / CmpAppForce communication-server components:
+  predominantly authenticated denial of service, plus an authenticated arbitrary-file-extension download
+  to the controller. Surfaced by the CODESYS fingerprint when the OPC UA ProductUri version parses below
+  3.5.19.20. This is a fingerprint and version exposure correlation, not an active exploit; confirm the
+  runtime build against the CERT@VDE advisory before treating any single CVE as present.

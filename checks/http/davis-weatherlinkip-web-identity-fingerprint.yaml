@@ -1,0 +1,59 @@
+# Davis Instruments WeatherLink IP data logger -- benign unauthenticated web-identity fingerprint.
+# A single read-only GET / returns the logger's embedded uIP web config page, which the device serves
+# WITHOUT authentication. Firmware-confirmed (lab-notes/davis-instruments-firmware-triage-2026-12-11.md,
+# WeatherLink IP firmware 1.1.5 -> WEATHERLINKIP_115_512K/256K.BIN): the config UI is the FreeRTOS +
+# uIP httpd demo adapted by Davis, serving the banner "WeatherlinkIP Configuration" (page <title> and
+# <h1>) and a form posting to the device-unique action "/WlIpFrm01". The HTTP response also carries a
+# distinctive "Server: http://www.weatherlink.com" header (used as a corroborating detection hint; the
+# body-get executor matches on body, so the banner string is the primary signal).
+# Identity only; no credentials are sent. disclosure_status: public.
+#
+# The logger's native UDP discovery (broadcast "discoverwlip" to :22222, device replies with
+# MAC/DID/HW/FW/console versions) and its serial-over-TCP data port are additional, more definitive
+# identity vectors captured as detection hints below -- not probed by this HTTP check.
+check_id: http-davis-weatherlinkip-web-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Davis Instruments"
+  product: "WeatherLink IP data logger"
+params:
+  path: "/"
+  body_regex: '(?i)weatherlinkip configuration|/WlIpFrm01'
+  success_status: 200
+  https: false
+  default_port: 80
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0846
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP GET / response from a Davis WeatherLink IP data logger: the embedded uIP config UI carrying the 'WeatherlinkIP Configuration' banner and/or the device-unique form action '/WlIpFrm01', and/or a 'Server: http://www.weatherlink.com' response header. Identifies the device as a Davis WeatherLink IP logger."
+    patterns:
+      - context: response
+        regex: "WeatherlinkIP Configuration|/WlIpFrm01|Server: http://www\\.weatherlink\\.com"
+  broad:
+    description: "Any HTTP response referencing the WeatherLink IP logger web UI (WeatherlinkIP Configuration banner or the weatherlink.com server string) -- Davis WeatherLink IP device-identification class."
+    patterns:
+      - context: response
+        regex: "[Ww]eatherlink[Ii][Pp]|weatherlink\\.com"
+references:
+  - "Firmware-confirmed: WeatherLink IP firmware 1.1.5 (WLIPUpdate115.dmg -> WEATHERLINKIP_115_512K.BIN / _256K.BIN), embedded uIP httpd config UI read directly. Triage: lab-notes/davis-instruments-firmware-triage-2026-12-11.md"
+  - "Web stack: FreeRTOS + uIP (Server header 'uIP/1.0' and 'http://www.weatherlink.com'); config form action /WlIpFrm01; stats pages index.shtml/stats.shtml/tcp.shtml."
+  - "Native UDP discovery (not probed here): broadcast 'discoverwlip' to UDP/22222 -> reply prefix 646973636f766572776c6970 + MAC + IP + HW/FW/console versions (getwlip.py in the Mac updater)."
+description: >
+  Benign unauthenticated web-identity fingerprint for the Davis Instruments WeatherLink IP data logger
+  (environmental / weather-station network logger). A single read-only GET / returns the logger's
+  embedded uIP web configuration page, served without credentials, carrying the distinctive banner
+  "WeatherlinkIP Configuration" and a form posting to the device-unique action "/WlIpFrm01" (the HTTP
+  response additionally bears a "Server: http://www.weatherlink.com" header). A match identifies the
+  device as a Davis WeatherLink IP logger for inventory and version-gated CVE correlation. The logger
+  also answers a native UDP discovery broadcast ("discoverwlip" on :22222) returning its DID and
+  hardware/firmware versions, noted as a detection hint. disclosure_status: public; FINGERPRINT_ONLY,
+  no secret, no authentication attempted.

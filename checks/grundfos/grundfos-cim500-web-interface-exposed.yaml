@@ -1,0 +1,79 @@
+# Built 2026-12-08 (WWS pumping gap -- closes the top ⭐⭐ Grundfos pumping target as detection coverage).
+# Net-new: no prior Grundfos candidate or check existed. Grounded in firmware triaged this session
+# (vendor firmware ingest): Grundfos CIM 500 V05.09.00, V06.18.07,
+# V08.10.00 and V10.01.00 "MKII" (98301408_CIM500_*.bin / firmware-CIM500-V06.18.07-gdk-da.bin).
+#
+# WHAT THIS IS: an exposed-management-interface identity check, same class as the Geo SCADA WebX,
+# Franklin Fueling web-console and ProMinent taco checks. The CIM 500 is the Grundfos Ethernet
+# Communication Interface Module -- it bridges pumps/controllers onto Modbus TCP, BACnet/IP, PROFINET IO,
+# EtherNet/IP and GENIpro TCP and serves the remote-config web UI. A network-reachable management
+# interface is the exposed-ICS-web-management surface CISA Water and Wastewater Sector guidance warns
+# against: the login + remote-config surface and the bridge onto the pump control network.
+#
+# WHAT THIS IS NOT (no overclaim): the CIM 500 is hardened at the credential layer. Across ALL firmware
+# versions V05->V10 it enforces a forced first-login password change ("First-time login requires password
+# to be changed"), a login lockout, and password hashing (firmware-verified). No baked private keys were
+# found (the PEM BEGIN/END strings in the image are the TLS library's label constants -- zero-byte bodies,
+# verified by offset). This check confirms reachability + identity ONLY; it is NOT a credential bypass and
+# asserts no default/weak credential. The probe sends unauthenticated GET "/" (+ fallback GET
+# "/index.html") -- no credentials, no writes.
+#
+# FINGERPRINT (firmware-verified, no live device): root "/" is a frameset referencing name="navigation"
+# and the nav frame /index.html, whose menu uses `class="nav" target="mainframe"` and includes the
+# Grundfos-distinctive /gp2p.html "GENIpro TCP Protocol" entry (GENIpro = Grundfos's own pump protocol)
+# plus /login.html; pages carry a Grundfos brand ("Grundfos CIM 500" / www.grundfos.com); the server
+# banner is "Server: eCos/1.0". 'high' requires a brand token AND the GENIpro/gp2p nav marker; any lesser
+# positive (nav + eCos banner without brand, or a lone brand/nav signal) -> 'low' (none/low/high scheme,
+# no medium). Fails closed (no brand and no nav -> NOT_APPLICABLE). Exercised against a mock in tests/smoke_test_grundfos_cim500_web_identity.py. confidence
+# ceiling: low (firmware-derived, not yet live-validated; the probe itself reports high/low/none).
+#
+# disclosure_status: public -- documented product + documented exposure class (detection coverage, not a
+# novel vulnerability; the module is credential-hardened, so there is no credential/key weakness to
+# disclose).
+
+check_id: grundfos-cim500-web-interface-exposed
+protocol: grundfos
+kind: native
+module: checks.grundfos.native.grundfos_cim500_web_interface_exposed
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:L (6.3 MEDIUM) -- a Grundfos CIM 500 Ethernet comms module (eCos/Softing; the Modbus TCP / BACnet IP / PROFINET / EtherNet/IP / GENIpro TCP bridge in front of Grundfos pumps and controllers) has its management web interface reachable on the network. This is the exposed-ICS-web-management class CISA Water/Wastewater guidance says to remove from untrusted networks: the remote-config surface and the bridge onto the pump control network. This check confirms reachability + identity ONLY; the module enforces a forced first-login password change + lockout and it asserts no credential bypass."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  # Gated by the Grundfos CIM 500 web identity probe (core/fingerprint.py
+  # probe_grundfos_cim500_identity): one unauthenticated GET "/" (+ fallback GET "/index.html") that
+  # requires a Grundfos brand token and/or the GENIpro/gp2p nav marker (fail-closed). Target: Grundfos
+  # CIM 500 Industrial Ethernet comms module (V05->V10, incl. MKII).
+  protocol_probe: grundfos_cim500_identity
+params:
+  default_port: 443
+  timeout: 5.0
+references:
+  - "Grundfos CIM 500 Industrial Ethernet communication interface module -- eCos RTOS + Softing Industrial Automation stack; management web UI (redirects :80 -> HTTPS); fieldbus bridge for Modbus TCP, BACnet/IP, PROFINET IO, EtherNet/IP and GENIpro TCP. Fingerprint derived from firmware V05.09.00 / V06.18.07 / V08.10.00 / V10.01.00 (grundfos.com Product Center)."
+  - "CISA / EPA Water and Wastewater Sector guidance: ICS/SCADA management and HMI web interfaces must not be reachable from untrusted networks; internet-exposed pump/controller and comms-module interfaces are a recurring intrusion vector."
+  - "core/fingerprint.py probe_grundfos_cim500_identity -- the read-only GET '/' (+ '/index.html') identity gate this check reuses."
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0822
+  analytic_story: "ICS Exposed Management Interface"
+  narrow:
+    description: >-
+      A Grundfos CIM 500 comms-module HTTP response: the served UI names "Grundfos CIM 500 Industrial
+      Ethernet", identifying an exposed Grundfos pump-network Ethernet comms module web interface.
+    patterns:
+      - context: response
+        regex: "Grundfos CIM ?500 Industrial Ethernet"
+description: >
+  The Grundfos CIM 500 is the Ethernet Communication Interface Module that bridges Grundfos pumps and
+  controllers onto Modbus TCP, BACnet/IP, PROFINET IO, EtherNet/IP and GENIpro TCP; it runs an eCos RTOS
+  with a Softing protocol stack and serves an HTTPS management web UI (redirects :80 -> HTTPS). This check
+  confirms such a module is network-reachable by reusing a read-only, unauthenticated GET "/" (with a
+  fallback GET "/index.html") that matches a Grundfos brand token plus the Grundfos-distinctive GENIpro
+  (/gp2p.html) nav marker -- a fingerprint derived from firmware (V05.09.00, V06.18.07, V08.10.00,
+  V10.01.00 MKII). A reachable management interface is the exposed-ICS-web-management class CISA Water and
+  Wastewater Sector guidance warns against: the remote-config surface and the bridge onto the pump control
+  network. The check identifies the interface only -- it sends no credentials, makes no writes, and does
+  NOT claim a credential bypass (the CIM 500 enforces a forced first-login password change + lockout across
+  all firmware versions, and ships no baked private keys). disclosure_status public: documented product +
+  documented exposure class, i.e. detection coverage, not a novel vulnerability.

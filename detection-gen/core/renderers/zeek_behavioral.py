@@ -78,7 +78,7 @@ def render(record: CheckRecord, mode: str) -> Optional[str]:
         f"# Pool/connection-exhaustion detector: counts connections held OPEN at once to the service\n"
         f"# host on tcp/{port} and raises a NOTICE when that reaches {thr_opt}. Concurrency is the\n"
         f"# faithful signal -- connection RATE cannot separate this attack from reconnect-heavy masters\n"
-        f"# (see lab-notes/detection-gen-pnnl-full-set-validation-2026-11.md). TUNE {thr_opt} to the\n"
+        f"# (validated against the PNNL OT-IDS dataset). TUNE {thr_opt} to the\n"
         f"# target device's real connection-pool / max-clients size at deploy time.\n"
         + "\n".join(meta) + "\n"
         + _tuning_lines(beh.get("tuning"))
