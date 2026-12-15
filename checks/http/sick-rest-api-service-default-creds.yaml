@@ -63,6 +63,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's HTTP POST to /api/CreateSessionToken carrying an Authorization: Basic header for user 'Service' (base64 'Service:servicelevel') with an empty JSON body — the SICK device-REST session-token endpoint. The distinctive signal is the request line POST /api/CreateSessionToken together with the Basic credential for the SICK 'Service' level."
+    match: all
     patterns:
       - context: request
         regex: "POST /api/CreateSessionToken"

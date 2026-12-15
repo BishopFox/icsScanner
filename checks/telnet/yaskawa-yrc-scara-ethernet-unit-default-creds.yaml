@@ -58,6 +58,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's own Telnet login attempt using the documented factory credential (USER:PASSWORD)"
+    match: all
     patterns:
       - context: request
         regex: "USER\\r\\n"

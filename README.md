@@ -2,7 +2,7 @@
 
 ![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
-[![CI](https://github.com/BishopFox/icsscanner/actions/workflows/ci.yml/badge.svg)](https://github.com/BishopFox/icsscanner/actions/workflows/ci.yml)
+[![CI](https://github.com/BishopFox/icsScanner/actions/workflows/ci.yml/badge.svg)](https://github.com/BishopFox/icsScanner/actions/workflows/ci.yml)
 
 A safety-first vulnerability scanner for ICS/OT protocols. It identifies devices and checks them against
 known CVEs and insecure defaults — **actively** (probing an explicit, authorized target list) or
@@ -18,7 +18,7 @@ emit deployable detection content for Zeek, Suricata, Sigma, and Splunk.
 The check corpus spans many ICS/OT protocols. Most checks target factory-default credentials and insecure
 defaults; the CVE-correlation candidates are built from structured vulnerability feeds — the ICS Advisory
 Project, Japan's MyJVN, CISA's CSAF 2.0 OT advisories, and ENISA's EU Vulnerability Database. Reporting is
-JSONL + a text summary, with HTML / CSV / SVG export. See `04-USAGE-GUIDE.md` for the full how-to, or
+JSONL + a text summary, with HTML, CSV, JSON, SARIF 2.1.0, and SVG export. See `04-USAGE-GUIDE.md` for the full how-to, or
 "Running a scan" below for the short version.
 
 ## Why this exists
@@ -37,9 +37,11 @@ an open, safety-first, actively extensible active-CVE-check layer for ICS. icsSc
 | `02-DISCLOSURE-PLAYBOOK.md` | The `disclosure_status` contract for consuming upstream findings safely |
 | `03-STYLE-AND-DECISIONS.md` | Identity, naming, and the private-for-now publication decision |
 | `04-USAGE-GUIDE.md` | Full how-to: CLI + web UI, target inventory/scan policy formats, safety model, API reference, troubleshooting |
-| `lab-notes/gap-survey-and-prior-art.md` | The 2026-08-12 prior-art sweep (Nessus, Nuclei, Metasploit, nmap NSE, geeknik/scada-scanner, ICS Advisory Project) |
-| `lab-notes/check-inventory.md` | Mapping of own findings (both sibling projects) to planned checks, with disclosure status |
-| `lab-notes/default-credentials-sweep.md` | Phase-by-phase log of the default-credentials sweep — most of the 98 checks' origin story |
+| `EXAMPLES.md` | Worked, runnable examples — passive dissection of the shipped sample capture, then an active safe-mode scan |
+| `AUTHORIZATION.md` | Operator guide to authorization and scope before a run — written permission, the inventory as scope boundary, active-vs-passive on a live network, rules of engagement |
+| `COVERAGE.md` | Detection coverage matrix (generated): active probes, passive parsers, and checks by protocol |
+| `LIMITATIONS.md` | What findings do and do not establish — inventory-grade identification, version-suppression scope, out-of-scope classes |
+| `05-PUBLIC-RELEASE-PIPELINE.md` | How this private repo becomes `BishopFox/icsScanner`: the staging review buffer, the disclosure/leak-guard model, the three scripts that run it |
 | `core/` | Engine — registry, target/policy loading, safety/throttling layer, logging, reporting |
 | `core/passive.py` / `core/detect_match.py` / `core/detections.py` | Zero-transmit passive mode — capture/dissect/inventory, native detection matching, the Observed-Activity report section |
 | `checks/` | Check registry content, organized by protocol; `checks/candidates/` holds research-stage stubs, never executable |
@@ -47,7 +49,6 @@ an open, safety-first, actively extensible active-CVE-check layer for ICS. icsSc
 | `icsscanner.py` | CLI driver — active `scan` and passive `discover sniff`; see above |
 | `icsscanner-web.py` / `web/` | Web UI — a local control panel over the same engine |
 | `templates/` | Example target-inventory and scan-policy YAML files |
-| `lab-notes/passive-mode.md` | Passive-mode architecture + TSA system-requirements (sizing from the PNNL OT-IDS dataset) |
 
 ## Operating modes
 
@@ -56,7 +57,7 @@ allows — the transmit posture is the safety-critical distinction:
 
 | Mode | Transmits? | Use when | Commands |
 |---|---|---|---|
-| **Passive** | No — RX-only, zero packets (`discover sniff`) | Live OT where active probing is disallowed (safety, fragile legacy devices, change control) | `discover sniff` (SPAN/TAP/pcap/Zeek-logs); `discover passive` (ARP-listen + Sparkplug — see the caveat below) |
+| **Passive** | No — RX-only, zero packets (`discover sniff`) | Live OT where active probing is disallowed (safety, fragile legacy devices, change control) | `discover sniff` (SPAN/TAP/pcap/Zeek-logs); `discover passive` (ARP + RaSTA + Sparkplug-B listen — see the caveat below) |
 | **Active scan** | Yes — sends probes, and opt-in logins | Assets you own or have explicit written permission to test | `scan` (default CLI / policy file / web UI); `discover active` (ARP sweep to find hosts first) |
 | **Malcolm interop** | Read-only API calls to *your own* Malcolm | You already run a Malcolm / Hedgehog passive stack | `discover malcolm` (read inventory + correlate; `--push` sends findings back); `discover sniff --push-malcolm` (push a passive run's findings) |
 
@@ -133,7 +134,6 @@ python3 icsscanner.py --inventory targets.yaml          # then scan only what pa
   but the Sparkplug path opens an MQTT subscribe — that transmits a SUBSCRIBE to the broker, so it is
   **not** literally zero-packet like `discover sniff`. Don't point it at a live OT broker assuming zero
   transmit.
-- Full architecture and the TSA system-requirements notes: `lab-notes/passive-mode.md`.
 
 If a target inventory entry has a `credential:` reference (auth-required checks like OPC-UA),
 set it in the keyring first: `python3 -c "import keyring; keyring.set_password('service',

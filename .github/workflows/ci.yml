@@ -3,6 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      # Doc-only commits can't affect the build; don't spend CI minutes on them.
+      # A push that also changes code still runs the full matrix.
+      - 'lab-notes/**'
+      - '**/*.md'
   pull_request:
 
 jobs:

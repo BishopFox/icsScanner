@@ -10,8 +10,8 @@
 # Mechanism confirmed DIRECTLY from firmware (this project, 2026-10-17, sidecar sweep of 222 Milesight
 # images + user-run john): the OS `root` account's password is the SHARED, hardcoded value `ms3456`,
 # reused fleet-wide. Our crack recovered `ms3456` from ELEVEN of fourteen distinct firmware across
-# THREE hash algorithms — DES (S_52 `T6RD1CUW422yY`, MSFImage_64 `mSYGpe07.UvOY`), md5-crypt
-# (`$1$acQMceF9$4er4Zf...` shared by ~8 product lines: C_21, MSFImage_31/32/45/51/71, T_45, T_47) and
+# THREE hash algorithms — DES (S_52 `<DES hash>`, MSFImage_64 `<DES hash>`), md5-crypt
+# (`<md5crypt hash>` shared by ~8 product lines: C_21, MSFImage_31/32/45/51/71, T_45, T_47) and
 # sha512-crypt (`$6$.37IPhH5...` on V_125/V_126/MSFImage_48) — all = `ms3456`. (Two images used a
 # different, uncracked root: C_31 and a V-series recovery account.) `/etc/passwd` gives root /bin/sh;
 # the device ships dropbear SSH.

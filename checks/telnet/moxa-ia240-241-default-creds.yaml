@@ -5,14 +5,14 @@
 #
 # UPDATE 2026-09-17 (ingest batch 4): DIRECTLY VERIFIED against real firmware --
 # `moxa-ia240-series-linux-firmware-v1.10.zip` (2019, JFFS2 extracted via jefferson): `/etc/shadow`
-# root hash `gs5hdcM0NRKeI` (DES-crypt) CRACKS TO "root" via Python's `crypt` module, and
+# root hash `<hash>` (DES-crypt) CRACKS TO "root" via Python's `crypt` module, and
 # `/etc/inetd.conf`'s `telnet stream tcp nowait root /bin/telnetd` is started unconditionally at
 # boot (`S20inetd` in `etc/rc.d/rcS.d`, no config gate) -- confirms both the credential AND the
 # always-on network exposure directly from vendor-shipped code, not just aggregator sourcing.
 # confidence raised to high. See checks/ftp/moxa-ia240-241-default-creds.yaml for the full
 # extraction detail (this is the same firmware image and same /etc/shadow entry).
 #
-# UPDATE 2026-09-17 (ingest batch 5): the SAME byte-identical root hash (gs5hdcM0NRKeI) was found
+# UPDATE 2026-09-17 (ingest batch 5): the SAME byte-identical root hash (<hash>) was found
 # in FOUR MORE IA-series firmware images this pass -- IA260, IA261, IA262, IA3341 (2010-2012) --
 # confirming this is a single shared credential across Moxa's whole IA-series ARM embedded-
 # computer line, not unique to IA240/241. See checks/ssh/moxa-ia-series-default-creds.yaml (new

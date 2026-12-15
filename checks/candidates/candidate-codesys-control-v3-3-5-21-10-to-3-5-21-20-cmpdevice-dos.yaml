@@ -1,0 +1,28 @@
+# CVE-correlation candidate (NOT executable). CODESYS Control V3 runtime in the narrow band 3.5.21.10 <=
+# v < 3.5.21.20, fingerprinted via vendor "CODESYS". CVE-2025-41691 (CERT@VDE VDE-2025-070): an
+# unauthenticated remote attacker triggers a NULL pointer dereference (CmpDevice, CWE-476) via crafted
+# communication requests, causing a DoS. Control RTE/Win (SL), HMI (SL), Runtime Toolkit in scope. The
+# affected window is narrow (only 3.5.21.10 through 3.5.21.19), so this uses a band, not an open "below".
+# Published; ships. Version-gated exposure correlation, not an active exploit check.
+check_id: candidate-codesys-control-v3-3-5-21-10-to-3-5-21-20-cmpdevice-dos
+protocol: codesys
+cve_id: CVE-2025-41691
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H (7.5 HIGH)"
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "CODESYS"
+  version:
+    min: "3.5.21.10"
+    fixed: "3.5.21.20"
+advisory_url: "https://certvde.com/en/advisories/VDE-2025-070"
+references:
+  - "https://nvd.nist.gov/vuln/detail/CVE-2025-41691"
+  - "https://certvde.com/en/advisories/VDE-2025-070"
+  - "CODESYS Control V3 3.5.21.10 <= v < 3.5.21.20 (VDE-2025-070): CVE-2025-41691, unauthenticated NULL-pointer-dereference DoS in CmpDevice (CWE-476); CVSS 3.1 7.5. V4 SL fixed 4.19.0.0."
+description: >
+  A CODESYS Control V3 runtime in the band 3.5.21.10 to below 3.5.21.20 was fingerprinted. Such runtimes
+  are affected by CVE-2025-41691, an unauthenticated NULL-pointer-dereference denial of service reached by
+  crafted communication requests. The advisory's affected window is narrow, so this candidate uses a band.
+  Surfaced by the CODESYS fingerprint when the OPC UA ProductUri version parses into the band. Fingerprint
+  and version exposure correlation, not an active exploit.

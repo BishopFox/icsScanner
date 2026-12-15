@@ -47,6 +47,22 @@ detection_hints:
     patterns:
       - context: request
         bytes: "\\x88\\x92\\xfe\\xfd\\x04\\x00"
+  # PROFINET DCP is a raw L2 protocol (EtherType 0x8892, no IP), so the byte-pattern renderers
+  # (Suricata, Zeek signature) cannot express it — a Suricata rule header has no 'ethernet' proto and
+  # a Zeek signature keys on an IP connection. The faithful detector is a Zeek PACKET analyzer: the
+  # Spicy grammar under detection-gen/analyzers/profinet-dcp/ parses the DCP Get/Set PDU, and this
+  # protocol_event block drives the generated NOTICE policy that tests the parsed service fields.
+  # Validated on Zeek 9.0.2: a real DCP Set(Control/Signal) Request raised the NOTICE; a cyclic RT
+  # frame on the same EtherType did not. service_id==4 is Set, service_type==0 is Request.
+  protocol_event:
+    zeek_event: "profinet_dcp::message"
+    event_params: "frame_id: count, service_id: count, service_type: count, dcp_option: count, dcp_suboption: count"
+    condition: "service_id == 4 && service_type == 0"
+    description: "A PROFINET DCP Set Request (service_id=Set, service_type=Request) on EtherType 0x8892 — the unauthenticated-Set root cause PISA-001 describes, parsed from the DCP PDU rather than byte-matched"
+    packet_analyzer:
+      name: PROFINETDCP
+      ethertype: 0x8892
+      source: profinet-dcp
 description: >
   PROFINET DCP's Set service has no authentication mechanism in the base protocol (PISA-001,
   PI/PROFIBUS & PROFINET International's own advisory — "Improper Access Control for DCP

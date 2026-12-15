@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Derive Suricata rules for the SOURCE-based OT attacks that content signatures can't catch —
 unauthorized-IP access and identity spoofing — by learning the authorized master->device flows from a
-known-good BASELINE capture and emitting an allowlist rule per protocol. Built 2026-11-06 (c1 of the
-PNNL detection work; see lab-notes/pnnl-validation.md).
+known-good BASELINE capture and emitting an allowlist rule per protocol. Built 2026-11-06 (part of the
+PNNL OT-IDS dataset detection work).
 
 detection-gen's normal rules come from icsScanner checks (a known vulnerable behavior -> a content
 signature). That cannot express "a DNP3/Modbus request to a device from a source that is not an
