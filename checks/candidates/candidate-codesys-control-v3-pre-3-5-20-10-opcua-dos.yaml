@@ -1,0 +1,26 @@
+# CVE-correlation candidate (NOT executable). CODESYS Control V3 runtime < 3.5.20.10, fingerprinted via
+# vendor "CODESYS". CVE-2024-5000 (CERT@VDE VDE-2024-026): an unauthenticated remote attacker uses a
+# malicious OPC UA client to send a crafted request causing a DoS (incorrect buffer-size calculation,
+# CWE-131). Control RTE/Win (SL), HMI (SL), Runtime Toolkit in scope. Published; ships. Version-gated
+# exposure correlation, not an active exploit check.
+check_id: candidate-codesys-control-v3-pre-3-5-20-10-opcua-dos
+protocol: codesys
+cve_id: CVE-2024-5000
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H (7.5 HIGH)"
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "CODESYS"
+  version:
+    fixed: "3.5.20.10"
+advisory_url: "https://certvde.com/en/advisories/VDE-2024-026"
+references:
+  - "https://nvd.nist.gov/vuln/detail/CVE-2024-5000"
+  - "https://certvde.com/en/advisories/VDE-2024-026"
+  - "CODESYS Control V3 < 3.5.20.10 (VDE-2024-026): CVE-2024-5000, unauthenticated OPC UA DoS (buffer-size miscalculation, CWE-131); CVSS 3.1 7.5. V4 SL fixed 4.12.0.0."
+description: >
+  A CODESYS Control V3 runtime below 3.5.20.10 was fingerprinted. Such runtimes are affected by
+  CVE-2024-5000, an unauthenticated denial of service triggered by a crafted OPC UA client request.
+  Surfaced by the CODESYS fingerprint when the OPC UA ProductUri version parses below 3.5.20.10.
+  Fingerprint and version exposure correlation, not an active exploit; confirm the build and that the
+  OPC UA server is enabled.

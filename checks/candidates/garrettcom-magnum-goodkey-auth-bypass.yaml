@@ -33,6 +33,7 @@
 check_id: candidate-garrettcom-magnum-goodkey-auth-bypass
 protocol: http
 cve_id: "CVE-2017-20234"
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (9.8 CRITICAL)"
 disclosure_status: public
 confidence: high
 fingerprint_precondition:

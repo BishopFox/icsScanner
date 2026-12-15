@@ -1,0 +1,40 @@
+# CVE-correlation candidate (NOT executable — no `kind`). Surfaces as a passive CVE finding when a
+# CODESYS Control V3 runtime is fingerprinted AND its version is below 3.5.19.0. The scanner already
+# fingerprints CODESYS and extracts a version via the OPC UA ApplicationUri/ProductUri
+# (opcua_identity_codesys -> vendor "CODESYS", e.g. "CODESYS Control for Linux SL 3.5.22"); the TCP/11740
+# gateway (codesys_gateway) and WebVisu (codesys_webvisu_identity) probes corroborate presence but do not
+# carry a version, so this candidate only fires when a version is known and parses below the fix.
+#
+# CODESYS Control V3 runtimes < 3.5.19.0 are exposed to the "CoDe16" cluster: 16 vulnerabilities in the
+# CODESYS V3 communication server (CmpApp/CmpAppBP/CmpAppForce/CmpTraceMgr), disclosed by Microsoft in
+# 2023, several of them unauthenticated remote code execution or denial of service, all fixed in 3.5.19.0;
+# plus CVE-2022-4224 (CWE-668, file access from IEC code; the fix changes the ForceIecFilePath default,
+# also 3.5.19.0). These are PUBLISHED CODESYS GmbH CVEs (no embargo), so this candidate ships. This is a
+# version-gated exposure correlation, not an active exploit check; confirm the exact runtime build against
+# the CODESYS security advisories before treating any single CVE as present.
+
+check_id: candidate-codesys-control-v3-pre-3-5-19-0-rce-cluster
+protocol: codesys
+cve_id: CVE-2022-4224
+severity: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H (8.8 HIGH)"
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "CODESYS"
+  version:
+    fixed: "3.5.19.0"
+advisory_url: "https://certvde.com/en/advisories/vendor/codesys/"
+references:
+  - "https://nvd.nist.gov/vuln/detail/CVE-2022-4224"
+  - "https://certvde.com/en/advisories/vendor/codesys/"
+  - "https://www.securityweek.com/microsoft-discloses-codesys-flaws-allowing-shutdown-of-industrial-operations-spying/"
+  - "https://www.bleepingcomputer.com/news/security/industrial-plcs-worldwide-impacted-by-codesys-v3-rce-flaws/"
+  - "CODESYS Control V3 < 3.5.19.0 cluster: the 16 'CoDe16' communication-server flaws disclosed by Microsoft (CmpApp / CmpAppBP / CmpAppForce / CmpTraceMgr; several unauthenticated RCE / DoS over the CODESYS protocol; fixed 3.5.19.0) + CVE-2022-4224 (NVD-confirmed CVSS 3.1 8.8, remote low-priv user reads/modifies system files and OS resources or DoS; NVD CPE 3.0 to < 3.5.19.0). Separately, versions < 3.5.19.20 are affected by the VDE-2023-019 CmpApp batch (own candidate)."
+description: >
+  A CODESYS Control V3 runtime below 3.5.19.0 was fingerprinted. Such runtimes are exposed to the
+  Microsoft-disclosed "CoDe16" cluster of 16 communication-server vulnerabilities (several unauthenticated
+  remote code execution or denial of service against the CODESYS protocol server, fixed in 3.5.19.0) and
+  to CVE-2022-4224. Surfaced by the CODESYS fingerprint (opcua_identity_codesys / codesys_gateway /
+  codesys_webvisu_identity) when the OPC UA ProductUri version parses below 3.5.19.0. This is a
+  fingerprint and version exposure correlation, not an active exploit; confirm the specific runtime build
+  and component set against the CODESYS and CERT@VDE advisories before treating any single CVE as present.

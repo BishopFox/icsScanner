@@ -47,7 +47,7 @@
 # CROSS-CUTTING NOTE, an honest correction/nuance to an earlier finding this session: reviewing
 # this manual prompted a second look at checks/candidates/moxa-iothinx-4530-moxa-sudo-default-
 # password.yaml's own cracked /etc/shadow entry for the "moxa" account:
-#     moxa:$y$j9T$...:0:0:99999:7:::
+#     moxa:<yescrypt hash>:0:0:99999:7:::
 # Field 3 (days since epoch password was last changed) is 0 -- per shadow(5), a `lastchg` of 0 is
 # the standard Linux convention for "administratively force a password change at next login"
 # (the same effect as running `chage -d 0 <user>`). This is genuinely consistent with the SAME
@@ -70,7 +70,7 @@
 # v1.0.img` (a real GPT disk image, EFI+Linux+data partitions; the Linux partition is itself a
 # live-boot layer containing `live/rfs.squashfs`, same DEBIAN_CUSTOM_ISO pattern already seen for
 # DA-681C earlier this session) independently confirms the SAME "moxa" account, cracked directly
-# from its SHA-512 crypt shadow hash (`$6$DrlknQ/u$...`, first candidate tried), sudo-group
+# from its SHA-512 crypt shadow hash (`<SHA-512 crypt hash>`, first candidate tried), sudo-group
 # member (`sudo:x:27:moxa`). This sample's shadow `lastchg` field is a real date (not 0), unlike
 # the ioThinx-4530 sample -- but this is a 2020-dated LIVE/PROVISIONING image, not necessarily
 # representative of final deployed-unit shadow state, so this doesn't change the forced-vs-

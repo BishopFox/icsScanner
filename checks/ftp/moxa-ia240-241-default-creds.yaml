@@ -9,7 +9,7 @@
 #
 # UPDATE 2026-09-17 (ingest batch 4): DIRECTLY VERIFIED against real firmware --
 # `moxa-ia240-series-linux-firmware-v1.10.zip` (2019, FWR_ia240_V1.10_Build_19010911.frm, JFFS2
-# extracted with jefferson) ships `/etc/shadow` with `root:gs5hdcM0NRKeI:...` -- a DES-crypt hash
+# extracted with jefferson) ships `/etc/shadow` with `root:<hash>:...` -- a DES-crypt hash
 # that CRACKS TO THE LITERAL STRING "root" via Python's `crypt` module (first candidate tried).
 # `/etc/inetd.conf` runs both `ftp` and `telnet` as root, unconditionally, via `S20inetd` in
 # `etc/rc.d/rcS.d` (always-run boot stage, no config gate); `/etc/ftpusers` denylist has `root`
