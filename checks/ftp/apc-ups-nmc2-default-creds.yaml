@@ -86,6 +86,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's own FTP USER/PASS attempts using the documented factory credentials for all 3 default account roles (apc:apc Administrator, device:apc Device User, readonly:apc Read-Only User)"
+    match: any
     patterns:
       - context: request
         bytes: "USER apc\\r\\nPASS apc\\r\\n"

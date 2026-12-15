@@ -1,0 +1,55 @@
+# Robustel RobustOS cellular router -- benign TLS-certificate identity fingerprint.
+# A single TLS handshake + cert read (no credentials): if the device presents the RobustOS web server
+# certificate, it is identified as a Robustel RobustOS router. Firmware-confirmed:
+# robustel/security-notes/evidence/www-server.crt, subject CN="Web Server",
+# O="GuangZhou Robustel Technologies Co., Limited", OU=R&T, emailAddress info@robustel.com.
+#   spki_sha256: bd0e6dd6c8d16839b0226c4667c0df250f7eb2b0903f8a0e36fc650241ce3678
+#   cert_sha256: 3ee7d562b42bc08d7800a2ac71bdbc8769a0ca535c662a02e3c7e0b5eedfafa2
+# IDENTITY ONLY -- benign cert read; independent of (and not gated by) the separate undisclosed finding
+# that the matching private key is fleet-shared (candidate robustel-robustos-fleet-shared-tls-key).
+# disclosure_status: public.
+# CAVEAT: SPKI/cert match catches units serving THIS server cert; other RobustOS models/versions may
+# present a different server cert (the sweep noted an m120x 5.3.6 cert with a different SPKI). The
+# CONSTANT identifier is the cert SUBJECT (CN="Web Server", O="GuangZhou Robustel") -- a subject-CN
+# match would be broader but needs a new executor; the passive detection_hints key on that subject
+# string, which a passive TLS sensor sees on the wire.
+check_id: https-robustel-robustos-tls-cert-fingerprint
+protocol: https
+kind: native
+module: checks.http.native.tls_hardcoded_server_key
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Robustel"
+  product: "RobustOS cellular router (R15xx/R20xx/R21xx/M120x family)"
+params:
+  default_port: 443
+  known_keys:
+    - label: "robustel-robustos-www-server"
+      spki_sha256: "bd0e6dd6c8d16839b0226c4667c0df250f7eb2b0903f8a0e36fc650241ce3678"
+      cert_sha256: "3ee7d562b42bc08d7800a2ac71bdbc8769a0ca535c662a02e3c7e0b5eedfafa2"
+detection_hints:
+  transport: tcp
+  app_protocol: tls
+  mitre_attack_id: T0846
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "TLS server certificate with subject O=\"GuangZhou Robustel Technologies\" CN=\"Web Server\" -- identifies a Robustel RobustOS router web interface."
+    patterns:
+      - context: response
+        regex: "GuangZhou Robustel"
+  broad:
+    description: "TLS certificate carrying the Robustel RobustOS web-server identity."
+    patterns:
+      - context: response
+        regex: "Robustel"
+references:
+  - "Firmware-confirmed: robustel/security-notes/evidence/www-server.crt (CN=Web Server, O=GuangZhou Robustel). Robustel sweep: lab-notes/robustel-firmware-sweep-2026-12-01.md."
+description: >
+  Benign TLS-certificate identity fingerprint for Robustel RobustOS cellular routers. A single
+  handshake + certificate read; if the presented cert matches the RobustOS web-server certificate
+  (SPKI bd0e6dd6… / subject CN="Web Server", O="GuangZhou Robustel"), the device is identified as a
+  Robustel RobustOS router. Identity only -- independent of the separate (undisclosed) fleet-shared
+  private-key finding. Matches units serving this server cert; other models/versions may present a
+  different cert (constant identifier is the subject O=GuangZhou Robustel). disclosure_status: public.

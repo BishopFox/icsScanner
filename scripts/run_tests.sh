@@ -1,6 +1,6 @@
 #!/bin/bash
-# Single entry point for the icsScanner test suite: every tests/smoke_test_*.py (ics-scanner and, if
-# present, the sibling detection-gen), the health check, and the benign-traffic detection gate.
+# Single entry point for the icsScanner test suite: every tests/smoke_test_*.py (ics-scanner and the
+# in-repo detection-gen subtree), the health check, and the benign-traffic detection gate.
 # Exits non-zero if anything fails. Run from the repo root (or anywhere; it cd's to its own repo).
 #
 #   scripts/run_tests.sh            # full suite
@@ -26,11 +26,14 @@ for t in tests/smoke_test_*.py; do
   run "$(basename "$t" .py)" python3 "$t"
 done
 
-if [ -d ../detection-gen/tests ]; then
+# The maintained detection-gen is the in-repo subtree (detection-gen/); its renderers ship with the
+# scanner, so that is what we test. A stale pre-merge copy may exist as a sibling (../detection-gen);
+# we deliberately do NOT run it (its renderers have diverged and lag the subtree).
+if [ -d detection-gen/tests ]; then
   echo "== detection-gen smoke tests =="
-  for t in ../detection-gen/tests/smoke_test_*.py; do
+  for t in detection-gen/tests/smoke_test_*.py; do
     [ -e "$t" ] || continue
-    run "detection-gen/$(basename "$t" .py)" bash -c "cd ../detection-gen && python3 tests/$(basename "$t")"
+    run "detection-gen/$(basename "$t" .py)" bash -c "cd detection-gen && python3 tests/$(basename "$t")"
   done
 fi
 

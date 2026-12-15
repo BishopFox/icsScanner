@@ -1,0 +1,18 @@
+# Zeek <-> Spicy glue for the PROFINET DCP packet analyzer.
+#
+# Registers a packet analyzer parsing PROFINET_DCP::Frame, and raises a Zeek event for a Get/Set PDU.
+# The EtherType 0x8892 -> this-analyzer mapping is done in profinet-dcp.zeek (PacketAnalyzer::register_
+# packet_analyzer), so this file stays a pure parse/event binding.
+
+packet analyzer spicy::ProfinetDCP:
+    parse with PROFINET_DCP::Frame;
+
+# Raised only for the Get/Set FrameID (where the PDU is actually parsed). Args are plain counts the
+# detection policy tests: service_id (Set=4), service_type (Request=0), and the first block's
+# option/sub-option (e.g. Control=0x05 / Signal=0x03).
+on PROFINET_DCP::Frame if (self?.getset)
+    -> event profinet_dcp::message(self.frame_id,
+                                   self.getset.service_id,
+                                   self.getset.service_type,
+                                   self.getset.option,
+                                   self.getset.suboption);

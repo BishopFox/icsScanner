@@ -19,7 +19,8 @@ from typing import Optional, Union
 
 import yaml
 
-from core.check import Check, CheckKind, CheckMetadata, Confidence, DisclosureStatus
+from core.check import (Check, CheckKind, CheckMetadata, Confidence, DisclosureStatus,
+                        SHIPPABLE_DISCLOSURE_STATUSES)
 
 
 def _norm_protocol(name: str) -> str:
@@ -75,6 +76,7 @@ def load_check_metadata(path: Union[str, Path]) -> CheckMetadata:
         detection_hints=data.get("detection_hints"),
         physical_access_reference=data.get("physical_access_reference"),
         not_automatable_reference=data.get("not_automatable_reference"),
+        out_of_scope_reference=data.get("out_of_scope_reference"),
     )
 
     if meta.is_candidate():
@@ -143,6 +145,8 @@ def metadata_to_yaml_dict(meta: CheckMetadata) -> dict:
         d["physical_access_reference"] = meta.physical_access_reference
     if meta.not_automatable_reference:
         d["not_automatable_reference"] = meta.not_automatable_reference
+    if meta.out_of_scope_reference:
+        d["out_of_scope_reference"] = meta.out_of_scope_reference
     if meta.risk_reason:
         d["risk_reason"] = meta.risk_reason
     return {k: v for k, v in d.items() if v is not None}
@@ -202,5 +206,5 @@ class CheckRegistry:
         copy. Not wired to any export tooling yet (posture is private-only per
         03-STYLE-AND-DECISIONS.md) — exists now so a future export step doesn't have to invent
         this filter, mirroring icsFuzzer's PUBLIC_ALLOWLIST discipline."""
-        shippable_statuses = {DisclosureStatus.DISCLOSED_FIXED, DisclosureStatus.PUBLIC}
-        return [c for c in self._checks.values() if c.metadata.disclosure_status in shippable_statuses]
+        return [c for c in self._checks.values()
+                if c.metadata.disclosure_status in SHIPPABLE_DISCLOSURE_STATUSES]

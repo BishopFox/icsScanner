@@ -20,8 +20,8 @@ Use GitHub Issues for bug reports and feature requests. A good bug report includ
 ## Development setup
 
 ```bash
-git clone https://github.com/BishopFox/icsscanner.git
-cd icsscanner
+git clone https://github.com/BishopFox/icsScanner.git
+cd icsScanner
 
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[full]"          # editable install + all per-check protocol libraries
