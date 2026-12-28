@@ -71,6 +71,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's own HTTP Basic Auth header carrying the literal default credential against the AppService's own Dictionaries endpoint — verified directly against basic_auth_default_creds.py's own base64 encoding of admin:admin"
+    match: all
     patterns:
       - context: request
         regex: "GET /api/v1/Dictionaries"

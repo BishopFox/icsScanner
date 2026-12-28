@@ -24,9 +24,9 @@ DETGEN = REPO / "detection-gen" if (REPO / "detection-gen" / "generate.py").exis
 sys.path.insert(0, str(REPO))
 
 from core.registry import CheckRegistry, load_check_metadata          # noqa: E402
-from core.check import DisclosureStatus, Confidence                   # noqa: E402
+from core.check import DisclosureStatus, Confidence, SHIPPABLE_DISCLOSURE_STATUSES  # noqa: E402
 
-SHIPPABLE = {DisclosureStatus.PUBLIC, DisclosureStatus.DISCLOSED_FIXED}
+SHIPPABLE = SHIPPABLE_DISCLOSURE_STATUSES
 
 # finding buckets
 BLOCK, WARN, INFO = "blocker", "warning", "info"
@@ -37,6 +37,35 @@ def add(sev, code, msg): findings.append((sev, code, msg))
 def rel(p: Path) -> str:
     try: return str(p.relative_to(REPO))
     except ValueError: return str(p)
+
+
+def _validator_python() -> str:
+    """Interpreter for the B3 real-tool validators (sigma / idstools / contentctl).
+
+    contentctl requires Python < 3.14, so on a 3.14+ host these deps cannot live in the
+    interpreter running this script; the validators then belong in a dedicated py<3.14 venv.
+    Resolution order: $HEALTH_VALIDATOR_PY, then conventional project validator venvs that
+    actually import all three modules, else the current interpreter (which, if the libs are
+    absent, lets B3 report a genuine gap rather than silently skip it)."""
+    want = ("sigma.collection", "idstools.rule", "contentctl.objects.constants")
+
+    def ok(py: str) -> bool:
+        if not py or not Path(py).exists():
+            return False
+        probe = "import importlib\n" + "\n".join(f"importlib.import_module({m!r})" for m in want)
+        return subprocess.run([py, "-c", probe], capture_output=True).returncode == 0
+
+    env = os.environ.get("HEALTH_VALIDATOR_PY")
+    if env and ok(env):
+        return env
+    home = Path.home()
+    for c in (DETGEN / ".venv" / "bin" / "python",
+              REPO / ".venv-validators" / "bin" / "python",
+              home / ".local" / "detgen-validator-venv" / "bin" / "python",
+              home / ".local" / "agentnsm-venv313" / "bin" / "python"):
+        if ok(str(c)):
+            return str(c)
+    return sys.executable
 
 
 # ---------------------------------------------------------------- Part A
@@ -153,11 +182,16 @@ def part_b(ctx):
         except Exception as e:
             add(WARN, "B1-render", f"could not run generate.py: {type(e).__name__}: {str(e)[:100]}")
 
-    # B2 coverage: armed checks with detection_hints should have output in detection-gen/output
+    # B2 coverage: armed SHIPPABLE checks with detection_hints should have output in
+    # detection-gen/output. Undisclosed/pending-fix checks are skipped: detection-gen deliberately
+    # generates no output for a non-shippable check by default (it is embargo-aware), so expecting
+    # output for one would be a false warning.
     out_dir = DETGEN / "output"
     if out_dir.exists():
         out_blob = " ".join(p.name for p in out_dir.glob("**/*"))
         for y, m in ctx["armed"].items():
+            if m.disclosure_status not in SHIPPABLE:
+                continue
             if m.detection_hints and _has_patterns(m.detection_hints):
                 slug = m.check_id.replace("_", "-")
                 if slug not in out_blob and m.check_id not in out_blob:
@@ -193,12 +227,15 @@ def part_b(ctx):
         add(INFO, "B2-coverage", "detection-gen/output not present; skipped coverage/orphan checks")
 
     # B3 real-tool validators
+    vpy = _validator_python()
+    if vpy != sys.executable:
+        add(INFO, "B3-validate", f"validator interpreter: {vpy}")
     for t in ("smoke_test_sigma.py", "smoke_test_suricata.py", "smoke_test_escu.py"):
         tp = DETGEN / "tests" / t
         if not tp.exists():
             continue
         try:
-            r = subprocess.run([sys.executable, str(tp)], capture_output=True, text=True, timeout=300, cwd=str(DETGEN))
+            r = subprocess.run([vpy, str(tp)], capture_output=True, text=True, timeout=300, cwd=str(DETGEN))
             if r.returncode != 0:
                 add(BLOCK, "B3-validate", f"{t} FAILED (rc={r.returncode}); real-tool rejected output: {(r.stdout+r.stderr).splitlines()[-3:]}")
             else:

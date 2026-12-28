@@ -1,0 +1,67 @@
+# Teltonika Networks RutOS WebUI identity fingerprint. Unauthenticated, read-only (single GET /),
+# FINGERPRINT_ONLY. Firmware-confirmed 2026-12-23 by unblob-extracting the official WebUI image
+# ATRM50_R_00.07.24.5_WEBUI.bin (UBI -> UBIFS -> squashfs; web root /www). The RutOS single-page app
+# shell is served (gzip-encoded) at the root as /www/index.html with an empty <title> (the SPA sets
+# it at runtime) but two build-stable, vendor-specific served references:
+#   <link rel="stylesheet" href="/brand/tokens.css?v=1" />   (the RutOS /brand theme tokens)
+#   <img src="/tlt_networks_logo.svg" />                     (Teltonika Networks logo, noscript block)
+# The versioned /assets/index-<date>-<hash>.js bundle names change per release and are NOT used; the
+# /brand path and tlt_networks_logo.svg filename are brand-stable across RutOS 00.07.x builds.
+#
+# UNAUTHENTICATED: uhttpd (/etc/config/uhttpd) serves the SPA shell at the web root with
+# redirect_https=1 (listen_http 80 -> listen_https 443), and the index is the login entry point
+# served without HTTP auth (authentication happens inside the app). HTTPS/443 default.
+#
+# SAFE BY CONSTRUCTION: fetches ONLY GET / (the static SPA shell). It issues none of RutOS's
+# authenticated ubus/LuCI actions. Identity only: it reports that the device IS a Teltonika RutOS
+# unit, not that any configuration or credential gap is live. No cve_id.
+check_id: http-teltonika-rutos-webui-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Teltonika Networks"
+  product: "RutOS device WebUI (RUT / RUTX / TRB / TAP / ATRM / EBG / DAP family, RutOS 00.07.x)"
+params:
+  path: "/"
+  body_regex: '/brand/tokens\.css.*tlt_networks_logo\.svg'
+  success_status: 200
+  https: true
+  default_port: 443
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: https
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response from a Teltonika RutOS WebUI root: the SPA shell references BOTH the RutOS /brand theme stylesheet and the Teltonika Networks logo tlt_networks_logo.svg. Both are firmware-confirmed, build-stable served references (unlike the version-hashed /assets bundles)."
+    match: all
+    patterns:
+      - context: response
+        regex: '/brand/tokens\.css'
+      - context: response
+        regex: 'tlt_networks_logo\.svg'
+  broad:
+    description: "Any HTTP response referencing the Teltonika Networks logo or RutOS /brand assets -- Teltonika RutOS device-identification class."
+    match: any
+    patterns:
+      - context: response
+        regex: 'tlt_networks_logo\.svg'
+      - context: response
+        regex: '/brand/(tokens|colors)\.css'
+references:
+  - "Firmware-confirmed 2026-12-23: Teltonika official WebUI image ATRM50_R_00.07.24.5_WEBUI.bin, unblob-extracted (UBI/UBIFS/squashfs) -- /www/index.html.gz serves <link href=/brand/tokens.css> and <img src=/tlt_networks_logo.svg>; /etc/config/uhttpd has redirect_https=1 with listen_http 80 / listen_https 443, serving the SPA shell unauthenticated at the root."
+  - "Research record for default credentials on this device class: checks/candidates/teltonika-rut-admin-admin01-default-creds.yaml"
+description: >
+  Unauthenticated identity fingerprint for Teltonika Networks RutOS devices (RUT, RUTX, TRB, TAP,
+  ATRM, EBG, DAP families on RutOS 00.07.x). A single read-only GET / returns the RutOS single-page
+  app shell, which references the /brand theme stylesheet and the Teltonika Networks logo
+  (tlt_networks_logo.svg); matching both identifies the device as a Teltonika RutOS unit
+  (FINGERPRINT_ONLY) for inventory. Benign: only the static SPA shell is fetched, read-only and
+  without HTTP auth (uhttpd serves it at the web root; login happens in-app), and no device action is
+  issued. No cve_id: device identity is not a vulnerability; default-credential exposure on this class
+  is tracked separately on the candidate research record. HTTPS/443 (HTTP/80 redirects to HTTPS).

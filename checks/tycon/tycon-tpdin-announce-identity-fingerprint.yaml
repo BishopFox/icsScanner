@@ -1,0 +1,60 @@
+# Tycon Systems TPDIN identity fingerprint via the Microchip "Announce" protocol, UDP 30303.
+# Unauthenticated, read-only, FINGERPRINT_ONLY. Built 2026-12-24 from a firmware sidecar sweep of the
+# Tycon ingest (lab-notes/tycon-firmware-sweep-2026-12-24.md), which re-armed the Tycon TPDIN
+# candidate (ICSA-26-351-09 / -246-08 / -202-01) by producing a served identity marker.
+#
+# MARKER, FIRMWARE-VERIFIED (not recalled, not taken on the sweep subagent's word — the bytes were
+# re-checked directly this pass): Tycon's TPDIN power controllers run Microchip's TCP/IP stack
+# "Announce" responder on UDP 30303. Tycon's own Discovery Tool (a stock Microchip TCPIP Discoverer)
+# broadcasts the query literal "Discovery: Who is out there?" + NUL + LF (confirmed in the tool's
+# TcpIpDiscoverTool.class, both v2.3 and v2.7; the port 30303 is the sipush 0x765F operand in that
+# bytecode). Each device replies with its config including its model name; the model strings
+# "TPDIN-SC48-20-V3", "TPDIN-Monitor-WEB2", "TPDIN-Monitor-WEB3" are present in the decoded device
+# firmware. On the wire the class-file modified-UTF-8 NUL (C0 80) collapses to a single 0x00.
+#
+# A CONFIRMED result = a UDP/30303 Announce reply whose bytes carry the ASCII "TPDIN" model marker
+# (unique to Tycon, firmware-confirmed). The probe matches that literal as a substring rather than
+# parsing the reply's exact byte offsets (which were not independently verified), so it never
+# false-positives and fails safe when the marker is absent. confidence=high: the TPDIN model marker in
+# a 30303 Announce reply is an unambiguous Tycon identity. No CVE -- asset identification.
+#
+# This is the Microchip Announce protocol (a reusable stack-level discovery mechanism); this check
+# scopes the positive to the Tycon TPDIN model marker. A future generic Microchip-Announce probe could
+# generalize it once a reply's full field layout is verified.
+check_id: tycon-tpdin-announce-identity-fingerprint
+protocol: tycon
+kind: native
+module: checks.tycon.native.tycon_tpdin_announce_identity
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  protocol_probe: tycon_tpdin_identity
+detection_hints:
+  transport: udp
+  app_protocol: microchip_announce
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "This scanner's Microchip Announce discovery query -- the ASCII 'Discovery: Who is out there?' followed by NUL and LF -- sent to UDP/30303. A reply carrying the 'TPDIN' model marker identifies the device as a Tycon Systems TPDIN power controller (TPDIN-SC48-20 / TPDIN-Monitor-WEB2/WEB3)."
+    patterns:
+      - context: request
+        regex: "^Discovery: Who is out there\\?\\x00\\x0a$"
+  broad:
+    description: "Any Microchip 'Announce' discovery query ('Discovery: Who is out there?') reaching UDP/30303 -- device discovery/identification traffic for the Microchip TCP/IP stack (Tycon TPDIN and other Microchip-stack devices answer it with their model and MAC)."
+    patterns:
+      - context: request
+        regex: "Discovery: Who is out there\\?"
+references:
+  - "Firmware-confirmed: lab-notes/tycon-firmware-sweep-2026-12-24.md. Query + port from Tycon Discovery Tool TcpIpDiscoverTool.class (Microchip TCPIP Discoverer); model strings TPDIN-SC48-20-V3 / TPDIN-Monitor-WEB2 / TPDIN-Monitor-WEB3 in decoded device firmware."
+  - "https://www.cisa.gov/news-events/ics-advisories/icsa-26-351-09"
+description: >
+  Unauthenticated identity fingerprint for Tycon Systems TPDIN power controllers (TPDIN-SC48-20,
+  TPDIN-Monitor-WEB2, TPDIN-Monitor-WEB3). A single read-only UDP query -- the Microchip TCP/IP stack
+  "Announce" discovery request ("Discovery: Who is out there?" + NUL + LF) to port 30303, the query
+  Tycon's own Discovery Tool sends -- returns an Announce reply carrying the device's model name.
+  Matching the firmware-confirmed "TPDIN" model marker in the reply identifies the device as a Tycon
+  TPDIN controller (FINGERPRINT_ONLY) for inventory and CVE correlation with the 2026 Tycon advisories
+  (ICSA-26-351-09 / -246-08 / -202-01, tracked as a candidate record). Benign: only the discovery
+  query is sent, no config-write Announce command and no credential. No CVE -- asset identification,
+  not a vulnerability.

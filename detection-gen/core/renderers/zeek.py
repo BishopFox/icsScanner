@@ -15,7 +15,7 @@ A second, richer mode — protocol-aware `.zeek` policy scripts that hook ICSNPP
 ATT&CK-for-ICS / ACID style keyed on `app_protocol` + `mitre_attack_id` — is a deliberate FUTURE
 addition: it needs an app_protocol -> (Zeek event, field) mapping table and only covers the subset of
 checks whose protocol ICSNPP dissects. The signature mode here is the recommended first step (broad
-coverage, no new metadata). See lab-notes and the passive-mode plan.
+coverage, no new metadata). See the passive-mode plan.
 
 Like the Suricata renderer these are passive DETECTION signatures (they raise a signature_match /
 NOTICE), never inline blocking — deployment decides what to do with a hit.
@@ -43,6 +43,25 @@ def _bytes_to_zeek_regex(byte_pattern: str) -> str:
     return "".join(f"\\x{b:02x}" for b in raw)
 
 
+def _zeek_regex_body(regex: str) -> str:
+    """Escape a check's regex for a Zeek `payload /.../` match. `/` is the delimiter. A literal `"`
+    is emitted as `\\x22`: Zeek's SIGNATURE-FILE lexer treats `"` as a string delimiter even inside
+    `/.../`, so an unescaped one aborts signature compilation with "missing quote" (confirmed on Zeek
+    9.0.2 against e.g. the mPower fingerprint's `id="WEBSITE_VERSION"` regex) — the byte-equivalent
+    `\\x22` matches the same `"` without tripping the lexer. (Defect found 2026-12-08.)"""
+    return regex.replace("/", "\\/").replace('"', "\\x22")
+
+
+def _zeek_frag(pattern: dict) -> str:
+    """One pattern -> a Zeek-regex fragment for an alternation branch. A `bytes` pattern becomes a
+    `\\xNN` escape run; a `regex` pattern is used after escaping (see _zeek_regex_body) and dropping a
+    leading `.*` (the alternation supplies one unanchoring `.*` for the whole group)."""
+    if "bytes" in pattern:
+        return _bytes_to_zeek_regex(pattern["bytes"])
+    escaped = _zeek_regex_body(pattern["regex"])
+    return escaped[2:] if escaped.startswith(".*") else escaped
+
+
 def _sig_id(check_id: str, mode: str, sid: int) -> str:
     base = re.sub(r"[^0-9a-zA-Z]+", "_", check_id).strip("_")
     return f"ics_scanner_{mode}_{base}_{sid}"
@@ -57,6 +76,13 @@ def render(record: CheckRecord, mode: str) -> Optional[str]:
 
     hints = record.detection_hints
     transport = hints.get("transport", "tcp")
+    # The Zeek signature framework keys a `payload` match on an IP connection (ip-proto tcp/udp). A
+    # raw L2 frame with no IP (e.g. PROFINET DCP, EtherType 0x8892) can't be matched here — a
+    # `ip-proto == tcp` signature would be silently inert. Emit nothing; the faithful detector is
+    # the Spicy/Zeek packet analyzer (zeek-protocol renderer). Shared predicate (see pattern_quality).
+    from core.pattern_quality import renders_on_ip
+    if not renders_on_ip(hints):
+        return None
     proto = "udp" if transport == "udp" else "tcp"
 
     # Zeek signatures match the REASSEMBLED stream, so drop trivially-generic patterns (noise, e.g.
@@ -73,16 +99,27 @@ def render(record: CheckRecord, mode: str) -> Optional[str]:
     # at offset 0 (a Modbus PDU follows the 6-byte MBAP header, responses carry their own headers),
     # so every pattern must be made unanchored with a leading `.*` or the signature is inert — the
     # Zeek-idiom equivalent of Suricata's unanchored `content:`. (Zeek's own docs write `payload /.*root/`.)
-    payload_conditions = []
-    for p in stream_patterns:
-        if "bytes" in p:
-            payload_conditions.append(f"    payload /.*{_bytes_to_zeek_regex(p['bytes'])}/")
-        elif "regex" in p:
-            # `/` is the Zeek regex delimiter, same as PCRE — escape a literal one (URLs etc.).
-            escaped = p["regex"].replace("/", "\\/")
-            # Prefix `.*` unless the author already made it unanchored, to avoid a double `.*`.
-            prefix = "" if escaped.startswith(".*") else ".*"
-            payload_conditions.append(f"    payload /{prefix}{escaped}/")
+    # >1 pattern is combined per the block's `match`. A Zeek signature AND-s its conditions, so
+    # several `payload` lines mean "all must match" — correct for `all` (co-occurrence) but wrong
+    # for `any` (alternatives), where it yields a signature that can never fire on a request
+    # carrying only one of them. For `any` we emit a SINGLE alternation `payload /.*(A|B)/`. A lone
+    # usable pattern keeps its byte-identical single-`payload` output. (Zeek's RE is flex-based —
+    # use capturing `(...)`, not PCRE `(?:...)`.)
+    match = (block.get("match") or "all").lower()
+    if len(stream_patterns) > 1 and match == "any":
+        alt = "|".join(f"({_zeek_frag(p)})" for p in stream_patterns)
+        payload_conditions = [f"    payload /.*({alt})/"]
+    else:
+        payload_conditions = []
+        for p in stream_patterns:
+            if "bytes" in p:
+                payload_conditions.append(f"    payload /.*{_bytes_to_zeek_regex(p['bytes'])}/")
+            elif "regex" in p:
+                # `/` is the Zeek regex delimiter; a literal `"` must become \x22 (see _zeek_regex_body).
+                escaped = _zeek_regex_body(p["regex"])
+                # Prefix `.*` unless the author already made it unanchored, to avoid a double `.*`.
+                prefix = "" if escaped.startswith(".*") else ".*"
+                payload_conditions.append(f"    payload /{prefix}{escaped}/")
     if not payload_conditions:
         return None
 

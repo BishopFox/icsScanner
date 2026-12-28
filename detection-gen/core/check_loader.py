@@ -5,8 +5,8 @@ consumer of icsScanner's check YAML as data, not a plugin loaded by icsScanner i
 A CheckRecord's `detection_hints` field carries this project's own real input: `narrow`/`broad`
 pattern lists, `transport`, `app_protocol`, `mitre_attack_id`. When a check has no
 `detection_hints` at all (every check authored before 2026-08-21, or any future one where a
-human simply didn't fill it in), `has_hints` is False and the pilot's code-inspection fallback
-(not yet built — see lab-notes/generator-design.md's open items) is the only other source of
+human simply didn't fill it in), `has_hints` is False and a code-inspection fallback
+(not yet built) is the only other source of
 truth. This loader does NOT invent hints when they're absent; it reports the absence honestly so
 the generator can decide what to do (skip, warn, or fall back), rather than silently returning an
 empty-but-present hints dict that would look identical to "no vulnerability class exists here."
@@ -34,6 +34,39 @@ from typing import Optional
 
 import yaml
 
+# detection_hints.status vocabulary. A check either produces a detection ("detected", the default
+# when the key is absent) or carries an explicit reason why it produces none. The three non-default
+# values each require a `reason` string; generate.py enforces that and treats them as "accounted for,
+# zero output expected" so they don't trip the no-output CI gate.
+STATUS_DETECTED = "detected"
+STATUS_NOT_WIRE_DETECTABLE = "not_wire_detectable"   # e.g. encrypted SSH auth, blank/blank Telnet
+STATUS_AWAITING_CAPTURE = "awaiting_capture"         # wire format not yet reverse-engineered
+STATUS_INTENTIONALLY_OMITTED = "intentionally_omitted"  # signature would fire on routine traffic
+VALID_STATUSES = frozenset({
+    STATUS_DETECTED, STATUS_NOT_WIRE_DETECTABLE, STATUS_AWAITING_CAPTURE, STATUS_INTENTIONALLY_OMITTED,
+})
+# Statuses that legitimately produce zero rendered output (everything but the default).
+NO_OUTPUT_STATUSES = VALID_STATUSES - {STATUS_DETECTED}
+
+# Raw-string mirror of core.check.SHIPPABLE_DISCLOSURE_STATUSES (the authoritative set). detection-gen
+# is standalone and imports nothing from the scanner's `core` — its own `core` package would shadow it
+# anyway — so the copy lives here, letting the generator skip non-shippable checks and emit no detection
+# rule for an embargoed finding by default. tests/smoke_test_disclosure_guard_sync.py holds it in step.
+SHIPPABLE_DISCLOSURE = frozenset({"public", "disclosed-fixed"})
+
+# detection_hints.<mode>.match — how to combine more than one pattern in a narrow/broad block.
+#   "any" = alternatives (OR): one request carries ONE of them (e.g. several default credential
+#           pairs, or two interchangeable identity queries).
+#   "all" = co-occurrence (AND): one request/stream carries ALL of them (e.g. a login URL together
+#           with its credential body, or a USER line followed by its PASS line).
+# The two readings produce opposite rules — Sigma must OR vs AND its selections, and the Suricata/
+# Zeek renderers must emit a single alternation vs several AND-ed clauses — and no default is right
+# for every check, so generate.py REQUIRES an explicit value whenever a mode lists >1 pattern. A
+# single-pattern mode ignores it. (Renderers fall back to "all" defensively if one slips through.)
+MATCH_ANY = "any"
+MATCH_ALL = "all"
+VALID_MATCH = frozenset({MATCH_ANY, MATCH_ALL})
+
 
 @dataclass
 class CheckRecord:
@@ -49,6 +82,7 @@ class CheckRecord:
     fingerprint_precondition: Optional[dict]
     detection_hints: Optional[dict]
     source_path: Path
+    disclosure_status: Optional[str] = None
 
     @property
     def has_hints(self) -> bool:
@@ -57,6 +91,25 @@ class CheckRecord:
     @property
     def is_candidate(self) -> bool:
         return self.kind is None
+
+    @property
+    def detection_status(self) -> str:
+        """The declared detection_hints.status, defaulting to 'detected' when absent."""
+        if not self.detection_hints:
+            return STATUS_DETECTED
+        return self.detection_hints.get("status", STATUS_DETECTED)
+
+    @property
+    def detection_reason(self) -> Optional[str]:
+        if not self.detection_hints:
+            return None
+        return self.detection_hints.get("reason")
+
+    @property
+    def is_shippable(self) -> bool:
+        """True when this check's disclosure status permits public release. A check with no
+        disclosure_status is treated as NOT shippable (fail-safe), matching export_public.py."""
+        return self.disclosure_status in SHIPPABLE_DISCLOSURE
 
 
 def load_check(path: Path) -> CheckRecord:
@@ -77,6 +130,7 @@ def load_check(path: Path) -> CheckRecord:
         fingerprint_precondition=data.get("fingerprint_precondition"),
         detection_hints=data.get("detection_hints"),
         source_path=path,
+        disclosure_status=data.get("disclosure_status"),
     )
 
 

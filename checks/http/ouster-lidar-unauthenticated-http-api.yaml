@@ -1,0 +1,59 @@
+# Ouster LiDAR unauthenticated device-HTTP-API detection — built 2026-10-13 (official-SDK GitHub
+# sweep). Ouster OS-series sensors (OS0/OS1/OS2/OSDome) expose a device HTTP API at
+# http://<sensor>/api/v1/ that the SDK (github.com/ouster-lidar/ouster-sdk SensorHttp) drives with
+# NO authentication of any kind -- read endpoints AND state-changing commands (sensor/cmd/
+# set_config_param, set_udp_dest_auto, system/cmd/reboot). CWE-306 (missing authentication for a
+# critical function). Full finding + endpoint list + SDK evidence in the research record
+# checks/candidates/ouster-lidar-unauthenticated-http-api.yaml.
+#
+# THIS CHECK IS SAFE + READ-ONLY: a single unauthenticated GET /api/v1/sensor/metadata. CONFIRMED
+# when it returns HTTP 200 with the Ouster sensor_info JSON (markers prod_line / image_rev /
+# build_rev) -- proving the API answers with no credential. It NEVER touches the cmd/* endpoints
+# (no reboot, no config change); it only reads the public-ish metadata to demonstrate the missing
+# auth. Driven by the generic unauthenticated_http_json_get executor.
+#
+# PRIOR-ART (2026-10-13, WebSearch): no public CVE/advisory found. DISCLOSURE RECLASSIFIED public
+# (2026-10-25, user decision): the absence of authentication on the Ouster device HTTP API is not an
+# embargoed secret -- it is an openly-documented design characteristic of the sensor, plainly visible
+# in Ouster's own PUBLIC SDK (github.com/ouster-lidar/ouster-sdk SensorHttp drives every /api/v1 call
+# over plain http:// with no Authorization/token/cookie). Like Modbus/BACnet having no auth, this is a
+# documented missing-authentication exposure (CWE-306), so the check is PUBLIC documented-coverage,
+# not a novel embargoed finding. The prepared coordinated-disclosure draft
+# (lab-notes/disclosures/ouster-lidar-unauthenticated-http-api-2026-10.md) is therefore optional, not a
+# gate on this check. confidence: low -- not verified against live hardware; the metadata key set is
+# from the SDK/docs, not a live capture.
+
+check_id: ouster-lidar-unauthenticated-http-api
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_json_get
+destructive: false          # read-only GET of the metadata endpoint; no state change
+risk_reason: []
+disclosure_status: public   # documented missing-auth (public Ouster SDK); reclassified 2026-10-25 (see header)
+confidence: low
+fingerprint_precondition:
+  protocol_probe: ouster_http_identity
+params:
+  path: "/api/v1/sensor/metadata"
+  json_markers: ["prod_line", "image_rev", "build_rev", "prod_sn"]   # Ouster sensor_info keys
+  success_status: 200
+  https: false
+  default_port: 80
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0813    # Denial of Control / loss of safety-adjacent (unauth reboot/reconfig surface)
+  analytic_story: "ICS Unauthenticated Access"
+  narrow:
+    description: "This scanner's single unauthenticated HTTP GET /api/v1/sensor/metadata against an Ouster LiDAR -- no Authorization header, no cookie. A 200 + Ouster sensor_info JSON (prod_line/image_rev) proves the device HTTP API is reachable with no credential."
+    patterns:
+      - context: request
+        regex: "GET /api/v1/sensor/metadata"
+  broad:
+    description: "Unauthenticated GETs to /api/v1/sensor/* against a LiDAR sensor from one source -- enumeration of an open device API; read-only metadata access is indistinguishable from a legitimate SDK client on the wire."
+    patterns:
+      - context: request
+        regex: "GET /api/v1/sensor/"
+references:
+  - "github.com/ouster-lidar/ouster-sdk (SensorHttp) + ouster_example: all /api/v1/* device calls use plain http:// with no auth; endpoints incl. sensor/cmd/set_config_param, sensor/cmd/set_udp_dest_auto, system/cmd/reboot. The SDK's only auth is studio.py's Studio-cloud OAuth2 (not the device)."
+  - "Prior-art (WebSearch 2026-10-13): no public CVE/advisory for an Ouster unauthenticated HTTP API; fw release notes (1.11, 2.3) confirm the REST API + destructive Reset Configuration exist."

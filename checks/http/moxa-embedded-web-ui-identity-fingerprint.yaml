@@ -1,0 +1,64 @@
+# Moxa embedded web-UI identity fingerprint. Unauthenticated, read-only (single GET / of the login
+# page), FINGERPRINT_ONLY. Firmware-confirmed (lab-notes/moxa-web-login-wire-format.md, from
+# moxa-mgate-mb3180-firmware-v2.7.rom Login.html): Moxa's shared embedded web login serves a page
+# whose form and hidden fields carry Moxa-coined marker strings --
+#   <form name="account_password_form" method="post" action="/" onsubmit="return loginLoad()">
+#   <input type="hidden" name="FakeChallenge" value="${FAKECHALLENGE}">
+# The account_password_form / FakeChallenge library was matched verbatim across the MGate (MB3180 /
+# 5000), NPort 6000 and MiiNePort families; FakeChallenge is the string shared family-wide. Matching
+# it on a GET of the login page identifies the device as a Moxa embedded web UI, benignly -- NO
+# credential is submitted and NO login POST is attempted.
+#
+# COMPLEMENTARY, NOT A DUPLICATE: the destructive Moxa default-credential checks
+# (checks/http/native/moxa_web_login_default_creds.py) attempt the SetSHA256/MD5 login and are
+# staged pending a per-product live success-marker confirmation. This check never logs in -- it only
+# reads the login page to confirm identity, so it ships now on the firmware-confirmed page markers.
+#
+# SCHEME: HTTP/80 (Moxa embedded web UIs default to plain HTTP). Clone with https:true /
+# default_port:443 for a TLS-fronted deployment.
+check_id: http-moxa-embedded-web-ui-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Moxa"
+  product: "embedded web UI (account_password_form / FakeChallenge login family: MGate / NPort 6000 / MiiNePort / MDS-MRX / CSM-400)"
+params:
+  path: "/"
+  body_regex: 'name="(account_password_form|FakeChallenge)"'
+  success_status: 200
+  https: false
+  default_port: 80
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response serving the Moxa embedded web-UI login page -- a form named account_password_form or a hidden FakeChallenge input (Moxa-coined marker strings from the shared SetSHA256/MD5 web-login library). Identifies the device as a Moxa embedded web UI (MGate / NPort 6000 / MiiNePort / MDS-MRX / CSM-400 family)."
+    patterns:
+      - context: response
+        regex: 'name="(account_password_form|FakeChallenge)"'
+  broad:
+    description: "Any HTTP response carrying the Moxa FakeChallenge login token -- Moxa embedded web-UI device-identification class."
+    patterns:
+      - context: response
+        regex: 'FakeChallenge'
+references:
+  - "Firmware-confirmed: moxa-mgate-mb3180-firmware-v2.7.rom Login.html / loginframe.html (account_password_form, FakeChallenge, SetSHA256), matched across MGate 5000 / NPort 6000 / MiiNePort. See lab-notes/moxa-web-login-wire-format.md."
+  - "Independently corroborated 2026-12-23 in moxa-firmware-for-mgate-5217-series-firmware-v1.5.rom: account_password_form / FakeChallenge / SetSHA256 present in plaintext (strings). The NPort 6000-G2 / MX-ROS line uses a different login stack and is out of this fingerprint's scope."
+description: >
+  Unauthenticated identity fingerprint for Moxa embedded web-UI devices (MGate, NPort 6000,
+  MiiNePort, MDS-MRX, CSM-400 and the wider family that shares Moxa's embedded web-login library). A
+  single read-only GET / returns the login page, whose form carries the firmware-confirmed Moxa
+  marker strings name="account_password_form" and the hidden name="FakeChallenge" field (verified in
+  moxa-mgate-mb3180-firmware-v2.7.rom and matched verbatim across the family). Matching them
+  identifies the device as a Moxa embedded web UI (FINGERPRINT_ONLY) for inventory and CVE
+  correlation. Benign: the login page is fetched read-only, no credential is submitted and no login
+  POST is attempted -- it is complementary to the destructive Moxa default-credential checks, which
+  stay staged pending per-product live confirmation. HTTP/80 primary; clone https:true/443 for a
+  TLS-fronted deployment.

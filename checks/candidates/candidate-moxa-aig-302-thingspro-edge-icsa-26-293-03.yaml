@@ -1,0 +1,47 @@
+# Candidate stub — ICSA build-queue sweep 2026-12-23 (scripts/csaf_coverage_gap.py). NOT executable
+# (no `kind`). Moxa AIG-302 ThingsPro Edge firmware, CISA ICSA-26-293-03 (released 2026-10-20),
+# reported by Ievgen Bondarenko. Moxa advisory MPSA-262560.
+#
+# WHY A CANDIDATE, NOT ARMED: the advisory states plainly "These vulnerabilities are not exploitable
+# remotely" — both carry CVSS AV:A (adjacent network), not AV:N. So the standing remote-scan model
+# does not reach them in a routed deployment. No default credential and no served identity marker for
+# the AIG-302 is given, and no AIG-302 firmware is in the local ingest (only ThingsPro manuals/API
+# docs, already reviewed clean). The hard-coded key lives in an on-device binary (/usr/bin/sysman),
+# which would need the firmware to extract.
+#
+# THE FINDING (both <= 1.4.0; fixed 1.4.1):
+#   CVE-2026-109813  CWE-321 hard-coded cryptographic key in /usr/bin/sysman: an unauthenticated
+#                    attacker with ADJACENT access can use the exposed private key to break confid-
+#                    entiality/integrity of comms. CVSS3.1 8.1, AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N.
+#   CVE-2026-109812  CWE-862 missing authorization on the internal API /api/v1/secrets/: a privileged
+#                    authenticated attacker with ADJACENT access reads sensitive info incl. key
+#                    material. CVSS3.1 6.8, AV:A/AC:L/PR:L/UI:N/S:C/C:H/I:N/A:N.
+# RELATED: checks/candidates/moxa-thingspro-gateway-default-password (a different ThingsPro product).
+# TO RE-ARM: the /api/v1/secrets/ path is a potential HTTP identity marker, but it is authz-gated and
+# the issue is adjacent-only; if a served, unauthenticated AIG-302 marker or the extractable shared
+# key is confirmed from firmware, a read-only identity (or tls_hardcoded_server_key) check becomes
+# possible. Not before.
+
+check_id: candidate-moxa-aig-302-thingspro-edge-icsa-26-293-03
+protocol: http
+cve_id: CVE-2026-109813
+severity: "CVSS:3.1/AV:A/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N (8.1 HIGH) — CVE-2026-109813 per CISA ICSA-26-293-03; CVE-2026-109812 is 6.8. Adjacent (AV:A), not remote. Scores copied from the advisory."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "Moxa"
+  product: "AIG-302 ThingsPro Edge"
+  version:
+    fixed: "1.4.1"   # ThingsPro Edge <= 1.4.0 affected (ICSA-26-293-03).
+description: >
+  Moxa AIG-302 ThingsPro Edge firmware <= 1.4.0, CISA ICSA-26-293-03: a hard-coded cryptographic key
+  in /usr/bin/sysman (CVE-2026-109813) and a missing-authorization flaw on the internal API
+  /api/v1/secrets/ (CVE-2026-109812). The advisory states the flaws are NOT remotely exploitable
+  (both AV:A adjacent). Candidate only: adjacent-access, no served unauth AIG-302 marker, key material
+  needs firmware (not in ingest). Fixed 1.4.1.
+advisory_url: "https://www.cisa.gov/news-events/ics-advisories/icsa-26-293-03"
+references:
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-293-03"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-109813"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-109812"

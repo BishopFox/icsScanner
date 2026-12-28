@@ -5,8 +5,8 @@ JSON schema on `splunk/security_content`'s GitHub `main` branch
 (schemas/EventBasedDetection.schema.json), which specifies FLAT top-level fields
 (mitre_attack_id, asset_type, product, security_domain, analytic_story, cve, plus
 creation_date/modification_date). Running the actual pip-installable `contentctl==5.6.0` against
-generated output (via `contentctl validate` in a real scaffolded project — see
-lab-notes/format-research.md's "ESCU version drift" section) revealed that version does NOT
+generated output (via `contentctl validate` in a real scaffolded project; the
+"ESCU version drift" finding) revealed that version does NOT
 accept that shape at all: it requires those same fields NESTED under a single `tags:` object, a
 single `date` field (not the creation/modification pair), and a real max length on `name`. The
 GitHub schema is evidently ahead of (or has drifted from) what's actually shipped and
@@ -22,7 +22,7 @@ inherent to how ESCU's content-pack model works (a Story is real, separate, cros
 content), not something a standalone generator can invent on the analyst's behalf. This
 renderer emits a name from a small curated bucket list (see `_KNOWN_STORIES`/`_analytic_story()`
 below) and documents the requirement explicitly in `how_to_implement` rather than silently
-assuming any name will resolve — until the 2026-09-05 sweep (project_open_tasks.md -52), this
+assuming any name will resolve — until the 2026-09-05 sweep, this
 field was unconditionally hardcoded to "ICS Default Credentials" for every check regardless of
 actual content, a real bug caught while generating content for the first non-credential checks;
 `detection_hints.analytic_story` is now a real per-check field, same posture as
@@ -101,19 +101,16 @@ def _mitre_ids(record: CheckRecord) -> list[str]:
     hints = record.detection_hints or {}
     mid = hints.get("mitre_attack_id")
     return [mid] if mid else ["T0812"]  # T0812 = Default Credentials, ATT&CK for ICS — this
-    # project's own established default per lab-notes/format-research.md's open question; most
+    # project's own established default; most
     # icsScanner checks are default-credentials findings, T0814 (Denial of Service) is used
     # explicitly instead when a check's own detection_hints override it (e.g. DoS/crash checks).
 
 
 _DEFAULT_STORY = "ICS Default Credentials"
 
-# Curated bucket list, fixed 2026-09-05 as part of the analytic_story sweep (see
-# project_open_tasks.md -52 for the full rationale/sweep writeup), 5th bucket added 2026-09-13
-# for the unauthenticated-disclosure check class (see ics-scanner/01-METHODOLOGY-AND-CHECKLISTS.md
-# and project_open_tasks.md's -58-adjacent entry — a real, distinct vuln shape this project's
-# checks were starting to accumulate with no bucket to put them in: MES3/Yaskawa/GE POWER LEADER/
-# Honeywell HICC-1100PT/SICAM RTU, see ics-scanner/lab-notes/side-quests.md). Deliberately NOT one
+# Curated bucket list, fixed 2026-09-05 as part of the analytic_story sweep, 5th bucket added
+# 2026-09-13 for the unauthenticated-disclosure check class (a real, distinct vuln shape this
+# project's checks were starting to accumulate with no bucket to put them in). Deliberately NOT one
 # story per check — ESCU's own Story concept is meant to group related analytics under one shared
 # narrative, and one-story-per-check would just be _MAX_NAME_LENGTH-shaped noise. A check's own
 # `detection_hints.analytic_story` (a plain string, added by the original sweep) must be one of
@@ -139,8 +136,8 @@ _KNOWN_STORIES = frozenset(
 
 
 def _analytic_story(record: CheckRecord) -> str:
-    """Real per-check value (`detection_hints.analytic_story`), added by the 2026-09-05 sweep —
-    see project_open_tasks.md -52. FIXES a real bug: this field used to be unconditionally
+    """Real per-check value (`detection_hints.analytic_story`), added by the 2026-09-05 sweep.
+    FIXES a real bug: this field used to be unconditionally
     hardcoded to "ICS Default Credentials" for every check regardless of actual content, silently
     mislabeling every non-credential finding (DoS/crash checks, auth-bypass checks, etc.) —
     caught while generating ESCU content for 3 new non-credential DNP3 candidates for the first
@@ -190,6 +187,12 @@ def render(record: CheckRecord, mode: str) -> Optional[str]:
         return None
     block = record.detection_hints.get(mode)
     if not block or not block.get("patterns"):
+        return None
+
+    from core.pattern_quality import renders_on_ip
+    # A raw-L2 (non-IP) protocol has no payload field a SIEM search could key on — same decision the
+    # suricata/zeek renderers make. Emit nothing; the faithful detector is the Zeek packet analyzer.
+    if not renders_on_ip(record.detection_hints):
         return None
 
     name, derived_stem = _derive_name_and_stem(record, mode)

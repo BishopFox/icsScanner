@@ -1,0 +1,54 @@
+# Candidate stub -- detection-only, NOT executable (no `kind`, no fingerprint_precondition, no
+# probe). Carries `detection_hints:` for detection-gen only, per the "CANDIDATES WITH HINTS"
+# convention in detection-gen/core/check_loader.py. No active probe exists or is planned: downloading
+# a block to a live controller would alter its program, outside this project's safety posture.
+#
+# Protocol-level characteristic of classic S7comm. The block-download sequence (Request download
+# 0x1A, Download block 0x1B, Download ended 0x1C) transfers program or data blocks to the controller
+# with no application-layer authentication. This is the wire primitive behind unauthorized logic
+# changes on classic S7 controllers.
+#
+# Function codes verified verbatim in the Wireshark S7comm dissector (packet-s7comm.c,
+# param_functionnames): 0x1A "Request download", 0x1B "Download block", 0x1C "Download ended".
+#
+# Byte-pattern derivation: same TPKT + COTP DT + S7 header framing as the other S7comm candidates;
+# the function code sits 8 bytes past the 0x32 0x01 (protocol id + ROSCTR Job) header start.
+
+check_id: candidate-s7comm-unauthenticated-block-download
+protocol: s7comm
+disclosure_status: public
+destructive: false
+confidence: high
+severity: >-
+  High (protocol-level unauthenticated program download; no per-vendor CVE -- classic S7comm has no
+  native command-source authentication). Downloading a block changes controller logic. Severity is
+  the exposure's; a legitimate engineering download uses the same sequence, so correlate with the source.
+description: >
+  The classic S7comm block-download sequence (Request download, Download block, Download ended)
+  transfers program or data blocks to a controller without application-layer authentication -- the
+  wire primitive behind an unauthorized logic change. Detection-only: no active probe exists or is
+  planned. A legitimate engineering-station download uses the same functions; correlate with the source.
+detection_hints:
+  transport: tcp
+  app_protocol: s7comm
+  mitre_attack_id: T0843
+  analytic_story: "ICS Unauthorized Command Execution"
+  narrow:
+    description: >-
+      An S7comm Request download job (ROSCTR 0x01, function 0x1A) -- the first step of a block
+      download. Anchored on TPKT + COTP DT + the S7 header (0x32 0x01), function 0x1A at the
+      parameter start.
+    patterns:
+      - context: request
+        regex: '\x03\x00[\x00-\xff]{2}\x02\xf0\x80\x32\x01[\x00-\xff]{8}\x1a'
+  broad:
+    description: >-
+      Any step of an S7comm block download: Request download (0x1A), Download block (0x1B), or
+      Download ended (0x1C). The unauthenticated program-download exposure class.
+    patterns:
+      - context: request
+        regex: '\x03\x00[\x00-\xff]{2}\x02\xf0\x80\x32\x01[\x00-\xff]{8}[\x1a\x1b\x1c]'
+references:
+  - "Wireshark S7comm dissector (epan/dissectors/packet-s7comm.c, param_functionnames: 0x1A Request download, 0x1B Download block, 0x1C Download ended)"
+  - "RFC 1006 (ISO Transport over TCP) + ISO 8073 Class 0 (TPKT/COTP framing)"
+  - "MITRE ATT&CK for ICS T0843 - Program Download"

@@ -1,0 +1,79 @@
+# Built 2026-12-08 (WWS level gap -- closes the top ⭐⭐ VEGA level target as detection coverage).
+# Net-new: no prior VEGA candidate or check existed. Grounded in firmware triaged this session
+# (vendor firmware ingest): VEGAPULS 6X PROFINET (SW1080) and EtherNet/IP
+# (SW1077), web-app v1.1.18. The PROFINET and EtherNet/IP builds ship a BYTE-IDENTICAL web-app
+# (SHA-256 a0c55cc1...), so one probe covers both industrial-Ethernet variants.
+#
+# WHAT THIS IS: an exposed-management-interface identity check, same class as the Geo SCADA WebX,
+# Franklin Fueling web-console, ProMinent taco and Grundfos CIM 500 checks. The VEGAPULS 6X is a
+# radar level sensor; its PROFINET/EtherNet-IP variants serve an Angular single-page management UI
+# (device config over Modbus-TCP / PROFINET / EtherNet/IP). A network-reachable management interface
+# is the exposed-ICS-web-management class CISA Water and Wastewater Sector guidance warns against.
+#
+# WHAT THIS IS NOT (no overclaim): the VEGAPULS 6X web SPA ships NO client-side secret -- firmware
+# triage found no hardcoded credential, API key, token or private key; the only IPs in the bundle are
+# the factory-default network parameters (device 192.168.0.110 / gateway 192.168.0.1). The device's
+# firmware application images are encrypted (entropy ~8.0). This check confirms reachability + identity
+# ONLY; it is NOT a credential bypass and asserts no default/weak credential. The probe sends one
+# unauthenticated GET "/" -- no credentials, no writes.
+#
+# FINGERPRINT (firmware-verified, no live device): the model-specific title served at "/" --
+# <title>VEGAPULS 6X</title> -- is REQUIRED for any positive. Two levels (low/high, the scanner's only
+# confidence values): title corroborated by at least one VEGA-distinctive build marker (the SSR
+# attribute `data-beasties-container` or the VEGA theme constant `--primary-theme-color:#1678c3` in the
+# inline <style>, both firmware-verified to co-occur in the real index.html) -> 'high'; the title alone,
+# uncorroborated -> 'low'. No title -> fail closed (NOT_APPLICABLE). The generic VEGA build shell WITHOUT
+# the model title is deliberately NOT accepted -- it is shared with sibling plics devices (e.g. VEGAMET
+# 800) and would not confirm a VEGAPULS 6X. The generic `<app-root>` element is supporting context only.
+# Exercised against a mock in tests/smoke_test_vegapuls_6x_web_identity.py. The check reports at its
+# metadata confidence ceiling 'low' regardless (firmware-derived, not yet live-validated).
+#
+# disclosure_status: public -- documented product + documented exposure class (detection coverage, not a
+# novel vulnerability; the SPA ships no secret, so there is no credential/key weakness to disclose).
+
+check_id: vegapuls-6x-web-interface-exposed
+protocol: vega
+kind: native
+module: checks.vega.native.vegapuls_6x_web_interface_exposed
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:L (6.3 MEDIUM) -- a VEGA VEGAPULS 6X radar level sensor (PROFINET / EtherNet-IP / Modbus-TCP) has its management web interface reachable on the network. This is the exposed-ICS-web-management class CISA Water/Wastewater guidance says to remove from untrusted networks: the remote device-config surface on a level-measurement sensor. This check confirms reachability + identity ONLY; the web SPA ships no credential or key, and it asserts no credential bypass."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  # Gated by the VEGAPULS 6X web identity probe (core/fingerprint.py probe_vegapuls_6x_identity): one
+  # unauthenticated GET "/" that requires the VEGAPULS 6X HTML title (a corroborating VEGA build marker
+  # -- data-beasties-container or theme constant #1678c3 -- raises the probe from low to high),
+  # fail-closed without the title. Target: VEGA VEGAPULS 6X radar (PROFINET + EtherNet/IP, web-app v1.1.18).
+  protocol_probe: vegapuls_6x_identity
+params:
+  default_port: 443
+  timeout: 5.0
+references:
+  - "VEGA VEGAPULS 6X radar level sensor -- PROFINET and EtherNet/IP variants (firmware SW1080 / SW1077) serve an Angular single-page management web UI (web-app v1.1.18). Fingerprint derived from firmware (vega.com/en-us/downloads); the PROFINET and EtherNet/IP web-apps are byte-identical."
+  - "CISA / EPA Water and Wastewater Sector guidance: ICS/SCADA management and HMI web interfaces must not be reachable from untrusted networks; internet-exposed sensor/controller interfaces are a recurring intrusion vector."
+  - "core/fingerprint.py probe_vegapuls_6x_identity -- the read-only GET '/' identity gate this check reuses."
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0822
+  analytic_story: "ICS Exposed Management Interface"
+  narrow:
+    description: >-
+      A VEGAPULS 6X radar web response: the served SPA names the model in its HTML title
+      (<title>VEGAPULS 6X</title>), identifying an exposed VEGA level-sensor management web interface.
+    patterns:
+      - context: response
+        regex: "<title>\\s*VEGAPULS 6X\\s*</title>"
+description: >
+  The VEGA VEGAPULS 6X is a radar level sensor; its PROFINET and EtherNet/IP variants (firmware SW1080 /
+  SW1077) serve an Angular single-page management web UI (device configuration over Modbus-TCP / PROFINET
+  / EtherNet/IP). This check confirms such a sensor is network-reachable by reusing a read-only,
+  unauthenticated GET "/" that matches the model title <title>VEGAPULS 6X</title> corroborated by a
+  VEGA-distinctive build marker (data-beasties-container or the VEGA theme constant #1678c3) -- a
+  fingerprint derived from firmware (web-app v1.1.18; the PROFINET and EtherNet/IP web-apps are
+  byte-identical). The shared VEGA build shell without the model title is NOT accepted (it would not
+  distinguish a VEGAPULS 6X from a sibling plics device), so the probe fails closed in that case. A reachable management interface is the exposed-ICS-web-management class
+  CISA Water and Wastewater Sector guidance warns against. The check identifies the interface only -- it
+  sends no credentials, makes no writes, and does NOT claim a credential bypass (the SPA ships no
+  client-side credential or key; the device application images are encrypted). disclosure_status public:
+  documented product + documented exposure class, i.e. detection coverage, not a novel vulnerability.

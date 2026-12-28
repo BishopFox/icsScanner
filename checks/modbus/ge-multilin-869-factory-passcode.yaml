@@ -37,6 +37,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's own read of the GE Multilin 869 Administrator password holding registers (0xF32D), and its Administrator-login write fallback (0xF322, role='Administrator', password='0') — IDENTICAL wire bytes to the 850 check's own narrow patterns, since both models document the same registers and role/password field layout on the same '8 Series' platform. This overlap is deliberate and honestly documented, not a bug: a real deployment cannot distinguish an 850 probe from an 869 probe by these bytes alone, matching the same real-world ambiguity the checks' own fingerprint_precondition gate exists to manage"
+    match: any
     patterns:
       - context: request
         bytes: "\\xfe\\x03\\xf3\\x2d\\x00\\x0b"

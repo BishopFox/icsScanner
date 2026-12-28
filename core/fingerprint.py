@@ -23,7 +23,7 @@ class FingerprintResult:
     model:      str = "unknown"
     firmware:   str = "unknown"
     serial:     str = "unknown"
-    confidence: str = "none"      # "high" / "medium" / "low" / "none"
+    confidence: str = "none"      # "high" / "low" / "none" (no "medium" — scanner taxonomy is two-level)
     method:     str = ""          # technique that produced this result
     extra:      dict = field(default_factory=dict)
 
@@ -315,6 +315,34 @@ _BACNET_VENDOR_TABLE: dict[int, str] = {
 }
 
 
+# ── PROFINET (PNO) Vendor ID table ────────────────────────────────────────────
+# PROFINET vendor IDs are assigned by PI (PROFIBUS & PROFINET International). No public offline
+# registry ships here, so this table holds only IDs confirmed from a vendor's own GSDML during a
+# firmware/ingest sweep. Extend it as more are confirmed; never guess.
+_PROFINET_VENDOR_TABLE: dict[int, str] = {
+    # Vendor-authored GSDML "Gsdml-V2.42-xinje-XSF5-20240722.xml" (VendorID 0x02CC, VendorName
+    # "XINJE") from the Xinje XSF5 slice-controller firmware; see
+    # lab-notes/xinje-firmware-sweep-2026-12-25.md.
+    0x02CC: "Xinje",
+}
+
+
+# ── HART manufacturer identification codes (FieldComm Common Tables, Table 8) ─────────────────────
+# Source: FieldComm Group "Current List of HART Manufacturer ID Codes" and the HART Common Tables
+# Specification (HCF_SPEC-183 / FCG TS20183, Rev 27.0, 2023-04-05). The code is the 2-byte
+# manufacturer identification number returned in HART Command 0 (Read Unique Identifier). Only
+# codes confirmed against a named public source are listed, so an unmapped code stays "unknown"
+# rather than being guessed. See lab-notes/azbil-ingest-triage-2026-12-26.md.
+_HART_VENDOR_TABLE: dict[int, str] = {
+    0x0013: "Fisher Controls",                        # Fisher FIELDVUE HART field device spec
+    0x002A: "Siemens",                                # Siemens SITRANS LT500 HART data spec
+    0x0036: "Azbil Corporation",                      # FieldComm list + registered SVP-V2/AVP307; former Yamatake
+    0x00B0: "Phoenix Contact",                        # nmap hartip-info.nse manufacturerName table
+    0x00B6: "Satron Instruments",                     # FCG TS20183 Rev 27.0 excerpt
+    0x00F9: "FieldComm Group",                        # FCG TS20183 Rev 27.0 excerpt
+}
+
+
 # ── Lookup helpers ────────────────────────────────────────────────────────────
 
 def lookup_oui(mac: str) -> str:
@@ -366,6 +394,23 @@ def lookup_odva_vendor(vendor_id: int) -> str:
 
 def lookup_bacnet_vendor(vendor_id: int) -> str:
     return _BACNET_VENDOR_TABLE.get(vendor_id, f"bacnet_vendor_{vendor_id}")
+
+
+def lookup_profinet_vendor(vendor_id: Optional[int]) -> Optional[str]:
+    """Return the PI/PNO vendor name for a PROFINET vendor ID, or None when it is not in the confirmed
+    table -- callers keep their 'unknown' default rather than guess a name from an unregistered id."""
+    if vendor_id is None:
+        return None
+    return _PROFINET_VENDOR_TABLE.get(vendor_id)
+
+
+def lookup_hart_vendor(manufacturer_id: Optional[int]) -> Optional[str]:
+    """Return the HART manufacturer name for a Command-0 manufacturer identification code, or None
+    when it is not in the sourced table -- callers keep their 'unknown' default rather than guess a
+    name from an unregistered code."""
+    if manufacturer_id is None:
+        return None
+    return _HART_VENDOR_TABLE.get(manufacturer_id)
 
 
 # ── Passive: ARP cache reader ─────────────────────────────────────────────────
@@ -507,7 +552,7 @@ def parse_modbus_fc43_mei(pdu: bytes) -> Optional[FingerprintResult]:
     vendor   = objects.get(0x00, "unknown")
     model    = objects.get(0x01, "unknown")
     firmware = objects.get(0x02, "unknown")
-    confidence = "high" if vendor != "unknown" and model != "unknown" else "medium"
+    confidence = "high" if vendor != "unknown" and model != "unknown" else "low"
     return FingerprintResult(
         vendor=vendor,
         model=model,
@@ -913,6 +958,92 @@ def probe_codesys_gateway(host: str, port: int = 11740, timeout: float = 5.0) ->
     )
 
 
+# ── CODESYS V2 runtime (TCP 1200/2455) active identify probe ─────────────────
+# Added 2026-12-26. CODESYS V2 (the 3S runtime 2.3.x) is a different protocol on a different port
+# from V3: the V3 paths (core/discovery.py codesys_v3_broadcast_scan, probe_codesys_gateway above)
+# never reach a V2 runtime. Unlike the banner-less V3 gateway, V2 answers a specific query, so this
+# is a real protocol exchange, not a bare-port heuristic. Wire format sourced from Digital Bond
+# Redpoint codesys-v2-discover.nse (Stephen Hilt, "Same as Nmap" license), the V2 analog of the
+# rapid7 codesys3.lua the V3 name request was ported from. See
+# lab-notes/codesys-v2-fingerprint-research-2026-12-26.md.
+#
+# The 7-byte query draws a reply whose first byte is 0xBB and which carries NUL-terminated
+# OS-name / OS-type / product-type strings at 0-based offsets 64 / 96 / 128. The V2 response has
+# NO vendor field, so this identifies the CODESYS v2 FAMILY (every 3S v2 runtime: WAGO, ABB,
+# Beckhoff-era, Fastwel CPM711/712, ...), with vendor left "unknown"; the OS/product strings carry
+# the device's own identity. CAVEAT: the 64/96/128 offsets are read from the NSE's parser, not yet
+# confirmed against a live capture, so "high" confidence requires a reply long enough to be a real
+# identification frame (reaches the first string field); the lone 0xBB signature byte is "low".
+_CODESYS_V2_QUERY_LE = bytes.fromhex("bbbb0100000001")  # little-endian query (Redpoint)
+_CODESYS_V2_QUERY_BE = bytes.fromhex("bbbb0100000101")  # big-endian query -- differs only in byte 6
+_CODESYS_V2_PORTS = (1200, 2455)                        # common defaults; some units relocate it
+
+
+def build_codesys_v2_request(big_endian: bool = False) -> bytes:
+    """The 7-byte CODESYS V2 identify query (Digital Bond Redpoint codesys-v2-discover.nse). The
+    little-endian and big-endian forms differ only in byte 6 (0x00 vs 0x01)."""
+    return _CODESYS_V2_QUERY_BE if big_endian else _CODESYS_V2_QUERY_LE
+
+
+def parse_codesys_v2_response(data: bytes) -> Optional[dict]:
+    """Parse a CODESYS V2 identify response. Gate: first byte 0xBB (per Redpoint). Returns
+    {os_name, os_type, product_type} as NUL-terminated latin-1 strings at 0-based offsets
+    64/96/128 (script-derived), or None if the gate fails. Fields past the frame end come back
+    empty rather than raising."""
+    if not data or data[0] != 0xBB:
+        return None
+
+    def _s(off: int) -> str:
+        if off >= len(data):
+            return ""
+        return data[off:].split(b"\x00", 1)[0].decode("latin-1", "replace")
+
+    return {"os_name": _s(64), "os_type": _s(96), "product_type": _s(128)}
+
+
+def probe_codesys_v2_identity(host: str, port: int = 1200, timeout: float = 5.0) -> FingerprintResult:
+    """Active CODESYS V2 runtime identify over TCP (default 1200; 2455 is the common alternate).
+    Sends the 7-byte Redpoint query -- little-endian first, big-endian on no reply -- and matches
+    the 0xBB response. Fail-closed: confidence 'none' if unreachable or no 0xBB reply. Vendor stays
+    'unknown' (the V2 response has no vendor field); the OS/product strings are the device identity.
+    Read-only: the query is an identify, never a program/write to the runtime."""
+    resp = b""
+    for be in (False, True):
+        sock = None
+        try:
+            sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            sock.connect((host, port))
+            sock.sendall(build_codesys_v2_request(big_endian=be))
+            resp = sock.recv(512)
+        except OSError:
+            resp = b""
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        if resp:
+            break
+    parsed = parse_codesys_v2_response(resp)
+    if parsed is None:
+        return FingerprintResult(confidence="none", method="codesys_v2_unreachable")
+    # 0xBB gate passed. "high" only when the reply reaches the first string field (a real
+    # identification frame); a lone signature byte is "low".
+    strong = len(resp) >= 65
+    return FingerprintResult(
+        vendor="unknown",  # V2 response carries no vendor field; this IDs the CODESYS v2 family.
+        model=parsed["product_type"] or "unknown",
+        confidence="high" if strong else "low",
+        method="codesys_v2_identify",
+        extra={"protocol": "codesys_v2", "port": port,
+               "os_name": parsed["os_name"], "os_type": parsed["os_type"],
+               "product_type": parsed["product_type"],
+               "note": "0xBB-gated CODESYS v2 identify (Redpoint); string offsets 64/96/128 script-derived"},
+    )
+
+
 # ── PCOM/TCP (Unitronics) active protocol-identity probe ─────────────────────
 # Added 2026-08-14 to unblock the CVE-2023-6448 default-password check (default-credentials
 # sweep, high-priority KEV finding) — see core/pcom_tcp.py for the wire-format source and
@@ -1171,7 +1302,7 @@ def _extract_bacnet_string(frame: bytes) -> Optional[str]:
 def probe_bacnet_identity(host: str, port: int = 47808, timeout: float = 2.0) -> FingerprintResult:
     """Active BACnet/IP identity probe: Who-Is (unicast) -> I-Am, then three ReadProperty
     requests for Vendor-Name/Model-Name/Firmware-Revision on the responding device object.
-    confidence='high' when both vendor and model resolve; 'medium' when only the I-Am itself
+    confidence='high' when both vendor and model resolve; 'low' when only the I-Am itself
     resolves (device_id/vendor_id known but the property reads didn't fill in text); 'none'
     otherwise, fail-closed like every other probe in this module."""
     sock = None
@@ -1233,7 +1364,7 @@ def probe_bacnet_identity(host: str, port: int = 47808, timeout: float = 2.0) ->
     )
     model = props.get("model_name", "unknown")
     firmware = props.get("firmware", "unknown")
-    confidence = "high" if (vendor_name != "unknown" and model != "unknown") else "medium"
+    confidence = "high" if (vendor_name != "unknown" and model != "unknown") else "low"
     return FingerprintResult(
         vendor=vendor_name,
         model=model,
@@ -1378,9 +1509,35 @@ def _extract_dnp3_string(frame: bytes, group: int, variation: int) -> Optional[s
     return None
 
 
+def parse_dnp3_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive DNP3 (IEEE 1815) recognizer, shared with the active probe's framing helpers. A DNP3
+    Data Link frame begins with the 0x05 0x64 sync, a 1-byte length, a control byte, a 2-byte
+    destination and a 2-byte source link address (little-endian), then a 2-byte header CRC covering
+    those first 8 bytes. Validating that header CRC is the fail-closed signal: a random payload that
+    merely starts 0x05 0x64 almost never carries a matching CRC-16/DNP. Surfaces the DNP3 source and
+    destination link addresses, and — if the frame happens to carry a Group 0 device-attribute string
+    (vendor/model) — those too. This is the canonical passive DNP3 signature (matches the CISA
+    icsnpp-dnp3 / Zeek DNP3 analyzer's sync+CRC validation)."""
+    if len(payload) < 10 or payload[:2] != _DNP3_START:
+        return None
+    if _dnp3_crc16(payload[:8]) != payload[8:10]:
+        return None
+    dst = payload[4] | (payload[5] << 8)
+    src = payload[6] | (payload[7] << 8)
+    vendor = _extract_dnp3_string(payload, 0x00, 0xF3) or "unknown"
+    model = _extract_dnp3_string(payload, 0x00, 0xF5)
+    return FingerprintResult(
+        vendor=vendor,
+        model=model or f"DNP3 outstation/master (link src {src})",
+        confidence="high",
+        method="dnp3_passive",
+        extra={"protocol": "dnp3", "dnp3_src": src, "dnp3_dst": dst, "dnp3_control": payload[3]},
+    )
+
+
 def probe_dnp3_identity(host: str, port: int = 20000, timeout: float = 4.0) -> FingerprintResult:
     """Active DNP3 identity probe: Read Group 0 Var 243 (Device Manufacturer's Name) then
-    Var 245 (Device Model). confidence='medium' when the vendor name resolves; 'none' if the
+    Var 245 (Device Model). confidence='low' when the vendor name resolves; 'none' if the
     target doesn't respond to either (unreachable, wrong protocol, or Group 0 not implemented —
     all fail closed identically, matching this module's convention elsewhere)."""
     sock = None
@@ -1419,7 +1576,7 @@ def probe_dnp3_identity(host: str, port: int = 20000, timeout: float = 4.0) -> F
     return FingerprintResult(
         vendor=vendor,
         model=model,
-        confidence="medium",
+        confidence="low",
         method="dnp3_group0_device_attributes",
     )
 
@@ -1552,12 +1709,63 @@ def _snmp_parse_response(data: bytes, expected_request_id: int,
         return None
 
 
+_SNMP_PDU_TAGS = {
+    0xA0: "GetRequest", 0xA1: "GetNextRequest", 0xA2: "GetResponse", 0xA3: "SetRequest",
+    0xA4: "Trap-v1", 0xA5: "GetBulkRequest", 0xA6: "InformRequest", 0xA7: "Trap-v2", 0xA8: "Report",
+}
+
+
+def parse_snmp_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive SNMP (v1/v2c/v3) recognizer, reusing the active probe's BER length helper. Validates the
+    ASN.1/BER message envelope — outer SEQUENCE, an INTEGER version (0=v1, 1=v2c, 3=v3), and for v1/v2c
+    an OCTET STRING community followed by an SNMP PDU tag (context-class 0xA0-0xA8) — then extracts the
+    SNMP version, community string, and PDU type. The structured envelope plus a recognized PDU tag is a
+    distinctive, fail-closed signal (gated to UDP 161/162 by the port table). The community string is
+    itself an inventory signal: a 'public'/'private' default, or a vendor-custom value. v3 messages have a
+    different (msgGlobalData) layout, recognized but not deep-parsed."""
+    try:
+        if not payload or payload[0] != 0x30:
+            return None
+        total_len, pos = _snmp_parse_ber_len(payload, 1)
+        if total_len > len(payload):          # declared length must fit the datagram
+            return None
+        if payload[pos] != 0x02:              # version INTEGER
+            return None
+        vlen, pos = _snmp_parse_ber_len(payload, pos + 1)
+        version = int.from_bytes(payload[pos:pos + vlen], "big")
+        pos += vlen
+        if version == 3:
+            return FingerprintResult(vendor="unknown", model="SNMPv3 agent", confidence="low",
+                                     method="snmp_passive", extra={"protocol": "snmp", "snmp_version": "v3"})
+        if version not in (0, 1):
+            return None
+        if payload[pos] != 0x04:              # community OCTET STRING
+            return None
+        clen, pos = _snmp_parse_ber_len(payload, pos + 1)
+        community = payload[pos:pos + clen].decode("latin-1", errors="replace")
+        pos += clen
+        pdu_tag = payload[pos]
+        if pdu_tag not in _SNMP_PDU_TAGS:
+            return None
+        ver_label = "v1" if version == 0 else "v2c"
+        return FingerprintResult(
+            vendor="unknown",
+            model=f"SNMP {ver_label} agent",
+            confidence="high",
+            method="snmp_passive",
+            extra={"protocol": "snmp", "snmp_version": ver_label,
+                   "snmp_community": community, "snmp_pdu": _SNMP_PDU_TAGS[pdu_tag]},
+        )
+    except (IndexError, ValueError):
+        return None
+
+
 def probe_snmp_identity(host: str, port: int = 161, timeout: float = 3.0) -> FingerprintResult:
     """Active SNMP identity probe: a single SNMPv1 GetRequest for sysDescr (1.3.6.1.2.1.1.1.0),
     community "public". sysDescr is free text (vendor-defined format, not a structured
     vendor/model split like the other probes here) — returned whole in `model` with `vendor`
     left "unknown" rather than guessing where to split it; a human/check author reads the actual
-    string. confidence='medium' (not 'high') to reflect that ambiguity. confidence='none' if
+    string. confidence='low' (not 'high') to reflect that ambiguity. confidence='none' if
     unreachable, the community string is wrong, or the device doesn't speak SNMP at all — SNMP
     silently drops requests with a bad community string rather than rejecting them, so a timeout
     here is indistinguishable from "wrong community" and both fail closed the same way."""
@@ -1586,7 +1794,7 @@ def probe_snmp_identity(host: str, port: int = 161, timeout: float = 3.0) -> Fin
     return FingerprintResult(
         vendor="unknown",
         model=sysdescr,
-        confidence="medium",
+        confidence="low",
         method="snmp_sysdescr",
     )
 
@@ -1958,15 +2166,17 @@ def probe_profinet_dcp(host: str, timeout: float = 3.0, interface: Optional[str]
             # exchange, rather than to the DCP multicast address every device would answer.
             if name_raw:
                 extra["name_of_station"] = name_raw.decode("ascii", errors="replace").strip("\x00").strip()
+            pn_vendor_name = "unknown"
             if device_id_raw and len(device_id_raw) >= 4:
                 vid, did = struct.unpack_from("!HH", device_id_raw, 0)
                 extra["profinet_vendor_id"] = f"0x{vid:04X}"
                 extra["profinet_device_id"] = f"0x{did:04X}"
+                pn_vendor_name = lookup_profinet_vendor(vid) or pn_vendor_name
 
             return FingerprintResult(
-                vendor="unknown",
+                vendor=pn_vendor_name,
                 model=model,
-                confidence="medium",
+                confidence="low",
                 method="profinet_dcp_identify",
                 extra=extra,
             )
@@ -2624,33 +2834,57 @@ def parse_slmp_frame(payload: bytes) -> FingerprintResult:
                     extra["slmp_cpu_type_code"] = f"0x{type_code:04x}"
                 # a MELSEC CPU model name identifies the vendor + model (enables CVE correlation),
                 # unlike the multi-vendor presence case below which claims no vendor.
-                return FingerprintResult(vendor="Mitsubishi Electric", model=name, confidence="medium",
+                return FingerprintResult(vendor="Mitsubishi Electric", model=name, confidence="low",
                                          method="slmp_cpu_model", extra=extra)
     return FingerprintResult(vendor="unknown", model="Mitsubishi MELSEC / SLMP device", confidence="low",
                              method="slmp_passive", extra=extra)
 
 
+# MELSOFT command codes (Nozomi NozomiNetworks/blackhat23-melsoft dissector, BH-MEA 2023). The login
+# steps 0x0131/0x0132 are the CVE-2021-20594/20598 auth path, so surfacing them passively is a defensive
+# signal (an observed MELSOFT login attempt against a safety PLC), not just inventory.
+_MELSOFT_COMMANDS = {
+    0x0121: "Open Initial", 0x0131: "Username Login", 0x0132: "Password Login",
+    0x0150: "Safety Run Mode Read", 0x1859: "File List Read", 0x1868: "File Read",
+}
+
+
 def parse_melsoft_frame(payload: bytes) -> Optional[FingerprintResult]:
-    """Parse a MELSOFT frame — the Mitsubishi GX Works <-> MELSEC engineering protocol on TCP/UDP 5562
-    (distinct from SLMP). Frame: subheader 0x5700 (request) / 0xD700 (response), a fixed 0x1111 marker at
-    offset 5, routing, a 2-byte data length at offset 19, then a command (0x021c request / 0x029c response)
-    and data. Unlike multi-vendor SLMP, MELSOFT is Mitsubishi-proprietary, so a MELSOFT speaker IS a
-    Mitsubishi MELSEC PLC. The subheader + the 0x1111 marker keep false positives off other 5562 traffic.
-    Validated against a real GX Works capture (ITI ICS-Security-Tools melsoft_tcp, 38k frames). Presence-
-    level: this capture carries no ASCII CPU-model field, so no model is asserted. Returns None on mismatch."""
+    """Parse a MELSOFT frame — the Mitsubishi GX Works <-> MELSEC engineering protocol, distinct from
+    SLMP, on TCP/UDP 5562 (MELSEC-Q) and TCP 5007 (iQ-R/iQ-F). Common shape: byte 0 = 0x57 (request) /
+    0xD7 (response) and a fixed 0x1111 marker at offset 5 (byte 1 is 0x00 on MELSEC-Q, 0x01 on an iQ-R
+    request); a 2-byte data length at offset 19 (little-endian). Unlike multi-vendor SLMP, MELSOFT is
+    Mitsubishi-proprietary, so a MELSOFT speaker IS a Mitsubishi MELSEC PLC; the byte-0 direction + the
+    0x1111 marker keep false positives off other traffic. For the longer iQ-R/iQ-F layout — recognised by
+    the length-consistency check 0x15 + data_length == frame length (the Nozomi blackhat23-melsoft
+    dissector) — the true command code is a big-endian u16 at offset 0x2D (request) / 0x2F (response) and
+    a response status is a big-endian u16 at offset 0x19 (0x0000 = success); known command codes are
+    named. Validated against a real GX Works capture (ITI ICS-Security-Tools melsoft_tcp, 5562) and
+    Nozomi's iQ-R pcaps (5007). Presence-level (no ASCII CPU-model field). Returns None on mismatch."""
     if len(payload) < 21:
         return None
-    sub = payload[0:2]
-    direction = "request" if sub == b"\x57\x00" else ("response" if sub == b"\xd7\x00" else None)
+    b0 = payload[0]
+    direction = "request" if b0 == 0x57 else ("response" if b0 == 0xD7 else None)
     if direction is None or payload[5:7] != b"\x11\x11":     # fixed MELSOFT marker at offset 5
         return None
-    extra = {"protocol": "melsoft", "melsoft_direction": direction,
-             "melsoft_data_length": int.from_bytes(payload[19:21], "little")}
+    data_length = int.from_bytes(payload[19:21], "little")
+    extra = {"protocol": "melsoft", "melsoft_direction": direction, "melsoft_data_length": data_length}
     if len(payload) >= 23:
         extra["melsoft_command"] = f"0x{int.from_bytes(payload[21:23], 'little'):04x}"
+    # iQ-R/iQ-F layout (Nozomi dissector): a command header follows offset 0x15, so the real command
+    # code sits at 0x2D (request) / 0x2F (response). Gate on the iQ-R length-consistency check so the
+    # shorter MELSEC-Q frame (which never reaches these offsets) is left on the legacy field above.
+    cmd_off = 0x2D if direction == "request" else 0x2F
+    if 0x15 + data_length == len(payload) and len(payload) >= cmd_off + 2:
+        code = int.from_bytes(payload[cmd_off:cmd_off + 2], "big")
+        extra["melsoft_command_code"] = f"0x{code:04x}"
+        if code in _MELSOFT_COMMANDS:
+            extra["melsoft_command_name"] = _MELSOFT_COMMANDS[code]
+        if direction == "response":
+            extra["melsoft_status"] = f"0x{int.from_bytes(payload[0x19:0x1b], 'big'):04x}"
     return FingerprintResult(vendor="Mitsubishi Electric",
                              model="Mitsubishi MELSEC PLC (MELSOFT / GX Works connection)",
-                             confidence="medium", method="melsoft_passive", extra=extra)
+                             confidence="low", method="melsoft_passive", extra=extra)
 
 
 # ── LS Electric XGT dedicated-protocol active protocol-identity probe ────────
@@ -2699,6 +2933,19 @@ def probe_xgt_identity(host: str, port: int = 2004, timeout: float = 5.0) -> Fin
             method="xgt_identity",
         )
     return FingerprintResult(confidence="none", method="xgt_identity_mismatch")
+
+
+def parse_xgt_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """LS Electric XGT FEnet dedicated protocol (TCP 2004) for the passive capture path. Every FEnet
+    frame — request and response — opens with the 8-byte ASCII company id 'LSIS-XGT' (offset 13 is the
+    direction marker: 0x33 request / 0x11 response). A frame carrying that magic confirms the XGT
+    PROTOCOL, not a hardware vendor — the same deliberate non-claim as parse_modbus_fc43_mei /
+    probe_slmp_identity. The active probe drives a read handshake; this reads whichever frame is
+    already on the wire. Returns None when the magic is absent (fail-closed)."""
+    if len(payload) < 16 or payload[0:8] != b"LSIS-XGT":
+        return None
+    return FingerprintResult(vendor="unknown", confidence="high", method="xgt",
+                             extra={"protocol": "xgt"})
 
 
 # ── Schneider UMAS (Modicon, over Modbus/TCP fn 0x5A) active protocol-identity probe ──
@@ -3315,12 +3562,20 @@ def probe_hartip_identity(host: str, port: int = 5094, timeout: float = 5.0) -> 
             return FingerprintResult(confidence="none", method="hartip_identity_mismatch")
 
         extra: dict = {}
+        hart_vendor = "unknown"
         try:  # best-effort Read Unique Identifier enrichment; device info begins at offset 15 (0-idx)
             sock.sendall(_HARTIP_CMD0)
             info = sock.recv(512)
             if len(info) >= 19 and info[0] == 0x01:
                 extra["expanded_device_type"] = int.from_bytes(info[15:17], "big")
                 extra["hart_protocol_major_revision"] = info[18]
+            # Manufacturer identification code: standalone 2-byte big-endian field at Cmd0 offset 31
+            # (0-idx), per nmap hartip-info.nse. Resolve it to a vendor name via the sourced FieldComm
+            # Common Tables map; leave "unknown" for an unmapped code (no guessing).
+            if len(info) >= 33 and info[0] == 0x01:
+                manid = int.from_bytes(info[31:33], "big")
+                extra["hart_manufacturer_id"] = manid
+                hart_vendor = lookup_hart_vendor(manid) or hart_vendor
         except OSError:
             pass
     except OSError:
@@ -3332,8 +3587,10 @@ def probe_hartip_identity(host: str, port: int = 5094, timeout: float = 5.0) -> 
             except OSError:
                 pass
 
+    # confidence stays "high" from the session-init confirmation (HART-IP is a multi-vendor FieldComm
+    # standard); vendor is named only when the Cmd0 manufacturer code resolves, else "unknown".
     return FingerprintResult(
-        vendor="unknown",  # HART-IP is a multi-vendor FieldComm standard — confirms the PROTOCOL
+        vendor=hart_vendor,
         confidence="high",
         method="hartip_session_init",
         extra=extra,
@@ -3391,6 +3648,113 @@ def probe_crimson_identity(host: str, port: int = 789, timeout: float = 5.0) -> 
         method="crimson_identity",
         extra=extra,
     )
+
+
+# ── Sixnet / Red Lion legacy device identity probes ─────────────────────────
+# Added 2026-12-12. Two OEM device families Sixnet (acquired by Red Lion Controls) distributed,
+# fingerprinted from their own shipped-firmware banners — recovered via Wayback from the retired
+# sixnet.com download portal (lab-notes/sixnet-redlion-wayback-firmware-triage-2026-12-12.md):
+#   - BlueTree Wireless cellular modems (Sixnet BT-5xxx/6xxx): the pre-auth Telnet banner is
+#     "Welcome to Bluetree Wireless" / "BlueTree Linux ... on an armv4tl" (firmware /etc/issue).
+#   - Sixnet / JBM Electronics serial gateway (the "Gateway Administration Utility", GAU): its web
+#     UI carries <title>Sixnet Administration Utility</title> / "Gateway Administation Utility
+#     (BETA)" (the vendor's own misspelling) plus "JBM Electronics"/"jbmconfig" in the served HTML
+#     (firmware home/httpd/jbmconfig).
+# Both reads are benign: the Telnet probe only reads the banner the server sends on connect (it
+# sends nothing and never attempts a login); the web probe issues a single unauthenticated GET.
+# These gate the documented-default credential checks in checks/telnet/ (CVE-2016-4521 BlueTree
+# factory accounts; the Sixnet/JBM gateway "gateway" password, ICSA-13-231-01B telnet-root class).
+def probe_sixnet_bluetree_identity(host: str, port: int = 23, timeout: float = 5.0) -> FingerprintResult:
+    """Read the pre-auth Telnet banner and match the BlueTree Wireless identity. No login attempt —
+    the server sends its banner on connect; this probe sends nothing."""
+    banner = b""
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        try:
+            for _ in range(3):
+                chunk = sock.recv(1024)
+                if not chunk:
+                    break
+                banner += chunk
+                if len(banner) >= 2048:
+                    break
+        except OSError:
+            pass
+    except OSError:
+        return FingerprintResult(confidence="none", method="sixnet_bluetree_telnet_mismatch")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    low = banner.decode("latin-1", "replace").lower()
+    if "bluetree wireless" in low or "bluetree linux" in low:
+        return FingerprintResult(
+            vendor="Red Lion Controls",
+            model="BlueTree Wireless cellular modem (Sixnet BT series)",
+            confidence="high",
+            method="sixnet_bluetree_telnet_banner",
+            extra={"family": "bluetree"},
+        )
+    return FingerprintResult(confidence="none", method="sixnet_bluetree_telnet_mismatch")
+
+
+def _sixnet_http_get(host: str, port: int, path: str, timeout: float) -> "bytes | None":
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        req = (
+            "GET " + path + " HTTP/1.0\r\n"
+            "Host: " + host + "\r\n"
+            "User-Agent: Mozilla/5.0\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("latin-1", "replace")
+        sock.sendall(req)
+        resp = b""
+        try:
+            while len(resp) < 16384:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                resp += chunk
+        except OSError:
+            pass
+        return resp
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def probe_sixnet_gateway_identity(host: str, port: int = 80, timeout: float = 5.0) -> FingerprintResult:
+    """Fetch the Sixnet/JBM 'Gateway Administration Utility' web UI and match its identity strings —
+    one unauthenticated GET of the web root, then the firmware-known GAU index path as a fallback."""
+    markers = ("sixnet administration utility", "gateway administation utility",
+               "jbmconfig", "jbm electronics")
+    for path in ("/", "/jbmconfig/html/index.html"):
+        resp = _sixnet_http_get(host, port, path, timeout)
+        if not resp:
+            continue
+        low = resp.decode("latin-1", "replace").lower()
+        if any(m in low for m in markers):
+            return FingerprintResult(
+                vendor="Red Lion Controls",
+                model="Sixnet / JBM Electronics serial gateway (GAU)",
+                confidence="high",
+                method="sixnet_gateway_web_identity",
+                extra={"family": "sixnet_gateway", "path": path},
+            )
+    return FingerprintResult(confidence="none", method="sixnet_gateway_web_mismatch")
 
 
 # ── Beckhoff ADS/AMS active protocol-identity probe (Tier-2 #3) ──
@@ -3649,7 +4013,7 @@ def parse_proconos_frame(data: bytes) -> FingerprintResult:
     vendor = "unknown"
     if plc_type:
         vendor = plc_type.split(":")[0].split()[0].strip() or "unknown"
-    confidence = "high" if (runtime or plc_type) else "medium"
+    confidence = "high" if (runtime or plc_type) else "low"
     return FingerprintResult(vendor=vendor, model=plc_type or "ProConOS PLC",
                              firmware=runtime or "unknown", confidence=confidence,
                              method="proconos_info", extra=extra)
@@ -3668,7 +4032,7 @@ def parse_saia_sbus_frame(data: bytes, station: int = 0) -> FingerprintResult:
     crc_ok = _crc16_xmodem(data[:-2]) == struct.unpack(">H", data[-2:])[0]
     fw = _longest_printable(data[9:-2]) if len(data) > 11 else ""
     extra = {"protocol": "ether_s_bus", "station": station, "crc_valid": crc_ok}
-    confidence = "high" if crc_ok else "medium"   # structure-only (odd CRC) is medium
+    confidence = "high" if crc_ok else "low"   # structure-only (odd CRC) is low
     return FingerprintResult(vendor="Saia-Burgess", model="PCD (S-Bus)", firmware=fw or "unknown",
                              confidence=confidence, method="saia_sbus_read_fw", extra=extra)
 
@@ -3758,6 +4122,170 @@ def probe_coap_identity(host: str, port: int = 5683, timeout: float = 5.0) -> Fi
     )
 
 
+def parse_coap_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive CoAP (RFC 7252) recognizer, gated to UDP 5683. CoAP's 4-byte header is
+    version(2b)|type(2b)|TKL(4b), code(1), message-id(2): version must be 1 (top two bits 0b01), the
+    token length <= 8, and the code class (top 3 bits of the code byte) one of 0 (request) or 2/4/5
+    (response). A 0xFF option-terminator introduces a CoRE link-format payload (/.well-known/core) when
+    present. Fail-closed on any structural mismatch."""
+    if len(payload) < 4 or (payload[0] & 0xC0) != 0x40:
+        return None
+    tkl = payload[0] & 0x0F
+    if tkl > 8 or len(payload) < 4 + tkl:             # token length (9-15 reserved); token must be present
+        return None
+    code_class = payload[1] >> 5
+    if code_class not in (0, 2, 4, 5):
+        return None
+    extra = {"protocol": "coap", "coap_code": f"{code_class}.{payload[1] & 0x1F:02d}"}
+    marker = payload.find(b"\xff")
+    if marker != -1 and marker + 1 < len(payload):
+        links = payload[marker + 1:].decode("latin-1", "replace").strip()
+        if links:
+            extra["core_links"] = links[:300]
+    return FingerprintResult(vendor="unknown", model="CoAP endpoint (IoT)", confidence="high",
+                             method="coap_passive", extra=extra)
+
+
+# ── LwM2M (OMA LightweightM2M) identity — a refinement of CoAP ──
+# LwM2M has no wire format of its own: LwM2M messages ARE CoAP messages (RFC 7252). Identity therefore
+# layers on top of the CoAP probe/parser. Two signals, both spec-defined: the CoRE Link Format at
+# /.well-known/core (the OMA-registered resource type rt="oma.lwm2m", or the standard OMA object tree),
+# and the Registration interface (POST /rd?ep=<name>) that every client sends to its server. Transports
+# are plain CoAP/UDP 5683, DTLS/UDP 5684 (PSK handshake — out of scope for an unauthenticated identity
+# probe), and CoAP-over-TCP/TLS. Sourced from the OMA LwM2M + RFC 7252 specs (see _guides/lwm2m.md).
+# These are the near-universal/mandatory LwM2M object ids (0 Security, 1 Server, 2 ACL, 3 Device,
+# 4 Connectivity Mon, 5 Firmware, 6 Location, 7 Conn Stats, plus common optional ones).
+_LWM2M_STD_OBJECTS = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 15, 16, 19, 21}
+_LWM2M_LINK_OBJ_RE = re.compile(r"</(\d+)(?:/\d+)*>")
+
+
+def _lwm2m_links_confidence(links: str) -> Optional[str]:
+    """Classify a CoRE Link Format payload as LwM2M. rt="oma.lwm2m" -> 'high' (the explicit OMA resource
+    type); otherwise the mandatory object cluster (Server /1 AND Device /3, plus >=3 standard objects
+    total) -> 'low'. None when it is not recognizably LwM2M."""
+    if not links:
+        return None
+    if "oma.lwm2m" in links.lower():
+        return "high"
+    objs = {int(m.group(1)) for m in _LWM2M_LINK_OBJ_RE.finditer(links)}
+    if {1, 3} <= objs and len(objs & _LWM2M_STD_OBJECTS) >= 3:
+        return "low"
+    return None
+
+
+def _coap_uri_path_query(payload: bytes):
+    """Walk CoAP (RFC 7252) options after the header+token, returning (uri_path_segments, uri_queries)
+    as string lists, or (None, None) on a structural mismatch. Option 11 = Uri-Path, 15 = Uri-Query.
+    Handles the 13/14 extended delta/length nibble encodings; fail-closed on a truncated/reserved run."""
+    if len(payload) < 4 or (payload[0] & 0xC0) != 0x40:
+        return None, None
+    tkl = payload[0] & 0x0F
+    if tkl > 8:
+        return None, None
+    off = 4 + tkl
+    n = len(payload)
+    opt_num = 0
+    paths: list = []
+    queries: list = []
+    while off < n:
+        b = payload[off]
+        if b == 0xFF:                                   # payload marker — options end
+            break
+        off += 1
+        delta = b >> 4
+        length = b & 0x0F
+        vals = {}
+        for which, nib in (("delta", delta), ("length", length)):
+            if nib == 13:
+                if off >= n:
+                    return None, None
+                vals[which] = payload[off] + 13
+                off += 1
+            elif nib == 14:
+                if off + 2 > n:
+                    return None, None
+                vals[which] = struct.unpack_from(">H", payload, off)[0] + 269
+                off += 2
+            elif nib == 15:
+                return None, None
+            else:
+                vals[which] = nib
+        opt_num += vals["delta"]
+        length = vals["length"]
+        if off + length > n:
+            return None, None
+        val = payload[off:off + length]
+        off += length
+        if opt_num == 11:
+            paths.append(val.decode("latin-1", "replace"))
+        elif opt_num == 15:
+            queries.append(val.decode("latin-1", "replace"))
+    return paths, queries
+
+
+def probe_lwm2m_identity(host: str, port: int = 5683, timeout: float = 5.0) -> FingerprintResult:
+    """Active LwM2M identity probe (plain CoAP/UDP 5683). Refines the CoAP probe: sends the same GET
+    /.well-known/core and inspects the CoRE Link Format reply for LwM2M markers (rt="oma.lwm2m", or the
+    standard OMA object tree /1 Server + /3 Device + others). confidence='high' on an explicit oma.lwm2m
+    resource type, 'low' on the mandatory-object cluster alone; 'none' when the reply is CoAP but not
+    LwM2M (the CoAP probe covers that) or unreachable. DTLS (5684) needs a PSK handshake and is out of
+    scope for an unauthenticated identity probe. Identity only — reads no credential, writes nothing."""
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(_COAP_WELLKNOWN_CORE, (host, port))
+        try:
+            data, src = sock.recvfrom(4096)
+        except OSError:
+            return FingerprintResult(confidence="none", method="lwm2m_identity_no_response")
+        if src[0] != host:
+            return FingerprintResult(confidence="none", method="lwm2m_identity_stale_src")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    if not (len(data) >= 4 and (data[0] & 0xC0) == 0x40 and data[2:4] == struct.pack(">H", _COAP_MSG_ID)):
+        return FingerprintResult(confidence="none", method="lwm2m_identity_mismatch")
+    marker = data.find(b"\xff")
+    links = data[marker + 1:].decode("latin-1", "replace") if marker != -1 else ""
+    conf = _lwm2m_links_confidence(links)
+    if conf is None:
+        return FingerprintResult(confidence="none", method="lwm2m_identity_not_lwm2m")
+    return FingerprintResult(
+        vendor="unknown",            # LwM2M is multi-vendor — confirms the PROTOCOL, not a vendor
+        model="LwM2M endpoint", confidence=conf, method="lwm2m_wellknown_core",
+        extra={"protocol": "lwm2m", "core_links": links.strip()[:300]})
+
+
+def parse_lwm2m_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive LwM2M recognizer over CoAP/UDP 5683 (tried before the generic CoAP parser). Two signals:
+    (1) the Registration interface — a CoAP POST (code 0.02) with Uri-Path 'rd' and an 'ep=' Uri-Query —
+    is definitive LwM2M client->server traffic (confidence='high'; the endpoint name is captured);
+    (2) a /.well-known/core reply whose CoRE links carry rt="oma.lwm2m" or the standard OMA object tree
+    (high/low via _lwm2m_links_confidence). Returns None when neither holds (fail-closed — the caller
+    then tries the generic CoAP parser)."""
+    paths, queries = _coap_uri_path_query(payload)
+    if paths and paths[0] == "rd" and payload[1] == 0x02:      # POST (0.02) to /rd... = registration
+        ep = next((q[3:] for q in queries if q.startswith("ep=")), None)
+        return FingerprintResult(
+            vendor="unknown", model=f"LwM2M client ({ep})" if ep else "LwM2M client",
+            confidence="high", method="lwm2m_registration",
+            extra={"protocol": "lwm2m", "endpoint": ep} if ep else {"protocol": "lwm2m"})
+    marker = payload.find(b"\xff")
+    if marker != -1 and marker + 1 < len(payload):
+        links = payload[marker + 1:].decode("latin-1", "replace")
+        conf = _lwm2m_links_confidence(links)
+        if conf:
+            return FingerprintResult(vendor="unknown", model="LwM2M endpoint", confidence=conf,
+                                     method="lwm2m_wellknown",
+                                     extra={"protocol": "lwm2m", "core_links": links.strip()[:300]})
+    return None
+
+
 # ── AMQP active protocol-identity probe (Tier-3 IIoT #2) ──
 # Added 2026-10-06 (discovery-protocol-backlog Tier-3). AMQP is the message-queue/telemetry broker
 # protocol on TCP 5672 (the project tracks Vertiv/Liebert AMQP candidates). AMQP opens with a fixed
@@ -3800,6 +4328,28 @@ def probe_amqp_identity(host: str, port: int = 5672, timeout: float = 5.0) -> Fi
         method="amqp_protocol_header",
         extra=extra,
     )
+
+
+def parse_amqp_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive AMQP recognizer, gated to TCP 5672. An AMQP connection opens with the 8-byte protocol
+    header beginning with the literal 'AMQP' (both the client header and the broker's version/SASL
+    header). Established traffic uses AMQP 0-9-1 frames: type(1) in {1 method, 2 content-header,
+    3 content-body, 8 heartbeat}, channel(2), size(4), payload, and a 0xCE frame-end octet. Recognizes
+    either shape; fail-closed otherwise."""
+    if len(payload) >= 4 and payload[:4] == b"AMQP":
+        extra = {"protocol": "amqp"}
+        if len(payload) >= 8:
+            extra["amqp_protocol_id"] = payload[4]
+            extra["amqp_version"] = f"{payload[5]}.{payload[6]}.{payload[7]}"
+        return FingerprintResult(vendor="unknown", model="AMQP broker/client", confidence="high",
+                                 method="amqp_passive_header", extra=extra)
+    if len(payload) >= 8 and payload[0] in (1, 2, 3, 8):
+        size = int.from_bytes(payload[3:7], "big")
+        if 7 + size < len(payload) and payload[7 + size] == 0xCE:
+            return FingerprintResult(vendor="unknown", model="AMQP broker/client", confidence="high",
+                                     method="amqp_passive_frame",
+                                     extra={"protocol": "amqp", "amqp_frame_type": payload[0]})
+    return None
 
 
 # ── NTCIP active protocol-identity probe (Transportation / ITS) ──
@@ -4050,6 +4600,26 @@ def probe_hsms_identity(host: str, port: int = 5000, timeout: float = 5.0) -> Fi
     if s_type == 0x07:   # Reject.req — still proves an HSMS peer answered
         return FingerprintResult(vendor="unknown", confidence="high", method="hsms_reject_req")
     return FingerprintResult(confidence="none", method="hsms_identity_mismatch")
+
+
+def parse_hsms_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive HSMS (SEMI E37) recognizer — the TCP transport for SECS-II/GEM on semiconductor / SMT /
+    ATE equipment (TCP 5000). Message = 4-byte big-endian length + 10-byte header (sessionID(2),
+    stream(1), function(1), pType(1), sType(1), systemBytes(4)). Validates the length prefix against the
+    datagram, pType == 0 (SECS-II), and sType in the HSMS range (0 data, 1-9 control). Distinct from
+    MELSEC SLMP on the same port, which instead leads with the 0x5000/0xd000/0x5400/0xd400 subheader
+    (an HSMS length prefix leads with 0x0000). Fail-closed; try this after SLMP on port 5000."""
+    if len(payload) < 14:
+        return None
+    msg_len = int.from_bytes(payload[0:4], "big")
+    if not (10 <= msg_len <= len(payload) - 4):       # length covers the 10-byte header (+ any body)
+        return None
+    if payload[8] != 0 or payload[9] > 9:             # pType must be 0 (SECS-II); sType 0..9
+        return None
+    return FingerprintResult(vendor="unknown", model="HSMS/SECS-II (SEMI E37) equipment",
+                             confidence="high", method="hsms_passive",
+                             extra={"protocol": "hsms", "hsms_stype": payload[9],
+                                    "hsms_session": int.from_bytes(payload[4:6], "big")})
 
 
 # ── SICK device REST-API identity probe ─────────────────────────────────────
@@ -4932,6 +5502,25 @@ def _rna_parse_msg(raw: bytes):
     return header, data_bytes
 
 
+def parse_factorytalk_rna_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Rockwell FactoryTalk Linx RNA (TCP 4241) for the passive capture path. Every RNA message —
+    request and response — opens with the 'rna\\xF2' magic and a length-delimited header/data envelope
+    (_rna_parse_msg). A valid envelope identifies the RNA service (Rockwell Automation); a response
+    carrying a non-empty session-id header is a confirmed server (confidence='high'), a bare valid
+    envelope is RNA framing without a confirmed session (confidence='low'). Identity only — does NOT
+    test CVE-2020-5801/5802. Returns None when the framing is absent (fail-closed)."""
+    parsed = _rna_parse_msg(payload)
+    if parsed is None:
+        return None
+    header, _data = parsed
+    session_id = (header.get("session-id") or "").strip()
+    return FingerprintResult(
+        vendor="Rockwell Automation", model="FactoryTalk Linx (RNA)",
+        confidence="high" if session_id else "low",
+        method="factorytalk_rna" if session_id else "factorytalk_rna_framing",
+        extra={"service": "RnaDaSvr", "protocol": "factorytalk_rna"})
+
+
 def _rna_recv_envelope(sock: "_socket.socket", timeout: float) -> Optional[bytes]:
     """Read exactly one RNA envelope (magic + 2 length-prefixed blocks) off the wire, following the
     protocol's own length fields rather than a fixed recv size — so a reply split across TCP segments
@@ -4978,7 +5567,7 @@ def probe_factorytalk_rna_identity(host: str, port: int = 4241, timeout: float =
     handshake and confirms the service by the response envelope: a well-formed `rna\\xF2` reply
     carrying a non-empty `session-id` header key is a genuine RNA server (confidence='high'); a
     well-formed envelope with no session-id assigned is still RNA framing but a degraded/partial
-    answer (confidence='medium'). This is identity only — it does NOT test CVE-2020-5801/5802 and
+    answer (confidence='low'). This is identity only — it does NOT test CVE-2020-5801/5802 and
     reads no version string (none is exposed in this handshake). See the section comment above."""
     sock = None
     try:
@@ -5012,11 +5601,11 @@ def probe_factorytalk_rna_identity(host: str, port: int = 4241, timeout: float =
             extra={"service": "RnaDaSvr", "port": port, "session_id": session_id},
         )
     # Valid rna\xF2 envelope echoed back but no session assigned — framing matched, server didn't
-    # complete the handshake. Report RNA framing at medium rather than claiming a confirmed server.
+    # complete the handshake. Report RNA framing at low rather than claiming a confirmed server.
     return FingerprintResult(
         vendor="Rockwell Automation",
         model="FactoryTalk Linx (RNA)",
-        confidence="medium",
+        confidence="low",
         method="factorytalk_rna_identity_no_session",
         extra={"service": "RnaDaSvr", "port": port},
     )
@@ -5358,12 +5947,552 @@ def probe_franklin_fueling_web_identity(host: str, port: int = 443, timeout: flo
     return FingerprintResult(
         vendor="Franklin Fueling Systems",
         model="Fuel-site controller (bb-web-server console)",
-        confidence="high" if (brand and setlogin) else "medium",
+        confidence="high" if (brand and setlogin) else "low",
         method="franklin_fueling_web_banner",
         extra={"protocol": "franklin_fueling_web", "port": port,
                "brand": brand, "set_login_header": setlogin,
                "note": "exposed Franklin Fueling web console (mc/tg bb-web-server platform); device auth "
                        "is WebAuthn/FIDO2 -- interface reachability, not a credential bypass."})
+
+
+# ── ProMinent "taco" water-treatment controller web identity (HTTP, port 80) ─────────────────────
+# Added 2026-11-19 (WWS coverage). ProMinent's Aegis II (cooling-tower biocide controller), DCM3/
+# DCM5b (Dulcometer dosing) and SF5 controllers share one embedded web stack -- a ".cgi file server"
+# the firmware itself calls "taco". Markers are FIRMWARE-VERIFIED (no live device) from the 2024-25
+# update images AP/APX/APQ/APS: served pages carry a `method="get" action="/taco.cgi"` form plus
+# `./css/taco.css` + `./js/taco.js`, and the device uses the `/taco.cgi?F0=..&F1=..` command grammar.
+# The httpd has a literal "taco.cgi with no command runs" default branch, so a parameterless GET is a
+# benign read and does NOT count toward the firmware's "5 incorrect logins" lockout (a login is a
+# SPECIFIC command, not any GET). The web UI is reachable unauthenticated (status-only per ProMinent
+# manuals), so this is an exposure/identity fingerprint, NOT a credential bypass.
+#   Read-only: GET "/" then (fallback) a no-command GET "/taco.cgi"; never sends credentials or any
+#   F0/F1 command value (F8 = factory reset). Exercised against a mock in
+#   tests/smoke_test_prominent_taco_web_identity.py.
+#   CAUTION: the bare "taco.cgi" token is not vendor-unique (cf. Taco Inc. HVAC controls), so a
+#   ProMinent brand string echoed in the page is REQUIRED for 'high'; taco markers alone are 'low'.
+_PROMINENT_BRAND = ("prominent", "aegis", "dulco")
+
+
+def _prominent_http_get(host: str, port: int, path: str, timeout: float):
+    """One unauthenticated HTTP(S) GET; returns the raw decoded response (headers+body) or None."""
+    request = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ics-scanner\r\n"
+               "Accept: */*\r\nConnection: close\r\n\r\n").encode()
+    sock = None
+    data = b""
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        if port in (443, 8443):  # some units may front the UI with TLS
+            import ssl as _ssl
+            sock = _ssl._create_unverified_context().wrap_socket(sock, server_hostname=host)
+        sock.sendall(request)
+        while len(data) < 16384:
+            try:
+                chunk = sock.recv(4096)
+            except _socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return data.decode("latin-1", "replace")
+
+
+def _prominent_taco_markers(resp: str) -> bool:
+    """Firmware-exact taco signature: the /taco.cgi form action plus a taco.js/taco.css asset ref."""
+    low = resp.lower()
+    return "/taco.cgi" in low and ("taco.js" in low or "taco.css" in low)
+
+
+def probe_prominent_taco_web_identity(host: str, port: int = 80, timeout: float = 5.0) -> FingerprintResult:
+    """Active ProMinent taco-platform controller web-identity probe. Matches the firmware-exact taco
+    web markers (`/taco.cgi` form action + taco.js/taco.css) in GET "/", falling back to a benign
+    no-command GET "/taco.cgi". Vendor is confirmed ProMinent only when a brand string is echoed in the
+    page ('high'); taco markers without a brand are reported at 'low' (the bare taco.cgi token is not
+    vendor-unique). Fails closed. Read-only; sends no credentials and no F0/F1 commands."""
+    root = _prominent_http_get(host, port, "/", timeout)
+    if root is None:
+        return FingerprintResult(confidence="none", method="prominent_taco_unreachable")
+    resp, path = root, "/"
+    if not _prominent_taco_markers(root):
+        cgi = _prominent_http_get(host, port, "/taco.cgi", timeout)  # benign: "no command runs"
+        if cgi is None or not _prominent_taco_markers(cgi):
+            return FingerprintResult(confidence="none", method="prominent_taco_mismatch")
+        resp, path = cgi, "/taco.cgi"
+    low = resp.lower()
+    brand = next((b for b in _PROMINENT_BRAND if b in low), None)
+    model = "taco-platform water-treatment controller"
+    if "aegis" in low:
+        model = "Aegis II cooling-tower controller"
+    return FingerprintResult(
+        vendor="ProMinent",
+        model=model,
+        confidence="high" if brand else "low",
+        method="prominent_taco_web",
+        extra={"protocol": "prominent_taco_web", "port": port, "path": path,
+               "brand_echoed": bool(brand),
+               "note": "taco .cgi web stack shared by ProMinent Aegis II / DCM3 / DCM5b / SF5 "
+                       "(firmware-verified markers). Pre-auth web UI is status-only -- exposure/"
+                       "identity, not a credential bypass. 'low' when no ProMinent brand string is "
+                       "echoed on the unauth page (bare taco.cgi is not vendor-unique; distinguish "
+                       "from Taco Inc. HVAC controls on a live check)."})
+
+
+# ── Teledyne ISCO Signature flow-meter web identity (HTTP) ────────────────────────────────────────
+# Added 2026-11-21. FIRMWARE-DERIVED (no live unit) from the Teledyne ISCO Signature flow-meter firmware
+# 4300V138.bin (water/wastewater flow metering). The device runs an embedded web admin server; its
+# pre-auth passcode-login page is served as-is and carries ISCO-web-family markers: the login form posts
+# to `check_passcode.html`, and pages declare meta `no_session_id` / `no_admin_session`. The "Signature"
+# brand string appears in the rendered menu/title. Privileged pages (firmware.html/reboot.html/config)
+# are passcode-gated server-side. The main instrument protocol is TCP/1700 (noted, not probed). This is
+# an exposure/identity fingerprint, NOT a credential test. CANDIDATE: marker logic is firmware-derived and
+# not yet validated against a live unit, so confidence is capped (see the probe docstring).
+_ISCO_SIG_LOGIN = "check_passcode.html"
+_ISCO_SIG_META = ("no_session_id", "no_admin_session")
+
+
+def _isco_http_get(host: str, port: int, path: str, timeout: float):
+    """One unauthenticated HTTP(S) GET; returns the raw decoded response (headers+body) or None."""
+    req = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ics-scanner\r\n"
+           "Accept: */*\r\nConnection: close\r\n\r\n").encode()
+    sock = None
+    data = b""
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        if port in (443, 8443):
+            import ssl as _ssl
+            sock = _ssl._create_unverified_context().wrap_socket(sock, server_hostname=host)
+        sock.sendall(req)
+        while len(data) < 16384:
+            try:
+                chunk = sock.recv(4096)
+            except _socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return data.decode("latin-1", "replace")
+
+
+def probe_isco_signature_identity(host: str, port: int = 80, timeout: float = 5.0) -> FingerprintResult:
+    """Active Teledyne ISCO Signature flow-meter web-identity probe. FIRMWARE-DERIVED markers from the
+    Signature web firmware (4300V138.bin): the pre-auth passcode login page posts to `check_passcode.html`
+    and carries meta `no_session_id` / `no_admin_session`. Vendor is reported only when those ISCO-web
+    markers match; 'high' additionally requires the "signature" brand echoed on the page (login/menu
+    title), else 'low' (the ISCO web stack may be shared with other ISCO flow instruments). Read-only: one
+    unauthenticated GET "/" (no action pages requested, no credentials sent). Fails closed. CANDIDATE: not
+    yet validated against a live unit."""
+    resp = _isco_http_get(host, port, "/", timeout)
+    if resp is None:
+        return FingerprintResult(confidence="none", method="isco_signature_unreachable")
+    low = resp.lower()
+    if _ISCO_SIG_LOGIN not in low or not any(m in low for m in _ISCO_SIG_META):
+        return FingerprintResult(confidence="none", method="isco_signature_mismatch")
+    brand = "signature" in low
+    return FingerprintResult(
+        vendor="Teledyne ISCO",
+        model="Signature flow meter" if brand else "ISCO web-UI flow instrument",
+        confidence="high" if brand else "low",
+        method="isco_signature_web",
+        extra={"protocol": "isco_signature_web", "port": port, "brand_echoed": brand,
+               "note": "Teledyne ISCO water/wastewater flow meter embedded web admin (passcode-gated: "
+                       "firmware update / reboot / config behind check_passcode.html). Main instrument "
+                       "protocol = TCP/1700 (not probed). Markers firmware-derived from 4300V138.bin, NOT "
+                       "live-validated; 'low' without the Signature brand string (ISCO web stack may be "
+                       "shared across flow instruments). Exposure/identity only -- not a credential test."})
+
+
+# ── Grundfos CIM 500 Ethernet comms-module web identity (HTTP/HTTPS) ──────────────────────────────
+# Added 2026-12-08 (WWS pumping gap). FIRMWARE-VERIFIED (no live unit) from Grundfos CIM 500 firmware
+# V05.09.00, V06.18.07, V08.10.00 and V10.01.00 "MKII" (98301408_CIM500_*.bin / firmware-CIM500-*.bin).
+# The CIM 500 is the Ethernet Communication Interface Module that fronts Grundfos pumps/controllers on
+# Modbus TCP, BACnet/IP, PROFINET IO, EtherNet/IP and GENIpro TCP; it runs an eCos RTOS + Softing stack
+# and serves an HTTPS management web UI (it redirects :80 -> HTTPS). A network-reachable management
+# interface is the exposed-ICS-web-management surface CISA WWS guidance warns against -- this module is
+# the remote-config + pump-network bridge. Identity/exposure ONLY, NOT a credential test: the CIM 500
+# enforces a forced first-login password change + login lockout + password hashing across ALL firmware
+# versions (verified V05->V10), so there is no default/weak credential to assert.
+#   Markers (byte-common V05->V10): root "/" is a frameset referencing name="navigation" + the nav frame
+#   /index.html, whose menu uses `class="nav" target="mainframe"` and includes the Grundfos-distinctive
+#   /gp2p.html "GENIpro TCP Protocol" entry (GENIpro = Grundfos's own pump protocol) plus /login.html;
+#   pages carry a Grundfos brand ("Grundfos CIM 500" / www.grundfos.com) and the server banner is
+#   "Server: eCos/1.0". Read-only: GET "/" then (fallback) the nav frame GET "/index.html"; no
+#   credentials, no writes. Exercised against a mock in tests/smoke_test_grundfos_cim500_web_identity.py.
+_GRUNDFOS_CIM_BRAND = ("grundfos", "cim 500", "cim500")
+_GRUNDFOS_CIM_NAV = ("gp2p.html", "genipro tcp protocol")   # Grundfos-distinctive nav target
+
+
+def _grundfos_http_get(host: str, port: int, path: str, timeout: float):
+    """One unauthenticated HTTP(S) GET; TLS-wrapped on 443/8443 (CIM 500 redirects :80 -> HTTPS).
+    Returns the raw decoded response (headers+body) or None."""
+    request = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ics-scanner\r\n"
+               "Accept: */*\r\nConnection: close\r\n\r\n").encode()
+    sock = None
+    data = b""
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        if port in (443, 8443):
+            import ssl as _ssl
+            sock = _ssl._create_unverified_context().wrap_socket(sock, server_hostname=host)
+        sock.sendall(request)
+        while len(data) < 32768:
+            try:
+                chunk = sock.recv(4096)
+            except _socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return data.decode("latin-1", "replace")
+
+
+def _grundfos_cim_markers(resp: str):
+    """Returns (brand, nav, ecos): a Grundfos/CIM-500 brand token, the GENIpro/gp2p nav marker, and the
+    eCos server banner -- all firmware-verified CIM 500 web signals."""
+    low = resp.lower()
+    brand = any(b in low for b in _GRUNDFOS_CIM_BRAND)
+    nav = any(n in low for n in _GRUNDFOS_CIM_NAV)
+    ecos = "server: ecos/1.0" in low
+    return brand, nav, ecos
+
+
+def probe_grundfos_cim500_identity(host: str, port: int = 443, timeout: float = 5.0) -> FingerprintResult:
+    """Active Grundfos CIM 500 Ethernet comms-module web-identity probe. Reads the pre-auth management
+    UI: GET "/" (frameset) then, if the nav marker is not already present, the navigation frame GET
+    "/index.html". Reports Grundfos only when a brand token AND the Grundfos-distinctive GENIpro/gp2p
+    nav marker both appear ('high'); any lesser positive (nav + eCos banner without brand, or a lone
+    brand/nav signal) -> 'low'. Fails closed. Read-only: no credentials, no writes. Markers firmware-verified
+    V05->V10 (not yet live-validated). Exposure/identity only -- CIM 500 enforces a forced first-login
+    password change, so this is NOT a credential test. See the module note."""
+    resp = _grundfos_http_get(host, port, "/", timeout)
+    if resp is None:
+        return FingerprintResult(confidence="none", method="grundfos_cim500_unreachable")
+    brand, nav, ecos = _grundfos_cim_markers(resp)
+    # root is a frameset -> the nav menu (with the GENIpro marker) lives in /index.html; fetch it.
+    if not nav:
+        idx = _grundfos_http_get(host, port, "/index.html", timeout)
+        if idx:
+            b2, n2, e2 = _grundfos_cim_markers(idx)
+            brand, nav, ecos = (brand or b2), (nav or n2), (ecos or e2)
+    if not brand and not nav:
+        return FingerprintResult(confidence="none", method="grundfos_cim500_mismatch")
+    # Two-level scheme (none/low/high — the scanner's confidence taxonomy; no medium): both the brand
+    # token AND the Grundfos-distinctive GENIpro/gp2p nav marker -> high; any lesser positive (nav+eCos
+    # banner without brand, or a lone brand/nav signal) -> low.
+    conf = "high" if (brand and nav) else "low"
+    return FingerprintResult(
+        vendor="Grundfos",
+        model="CIM 500 Industrial Ethernet comms module",
+        confidence=conf,
+        method="grundfos_cim500_web",
+        extra={"protocol": "grundfos_cim500_web", "port": port,
+               "brand": brand, "genipro_nav": nav, "ecos_banner": ecos,
+               "note": "Grundfos CIM 500 Ethernet comms module management web UI (eCos/Softing; Modbus "
+                       "TCP / BACnet IP / PROFINET / EtherNet/IP / GENIpro TCP bridge to the pump "
+                       "network). Exposure/identity only -- CIM 500 enforces a forced first-login "
+                       "password change + lockout across all firmware versions, so NOT a credential "
+                       "bypass. Markers firmware-verified V05->V10, not yet live-validated."})
+
+
+# ── VEGAPULS 6X radar web-identity ────────────────────────────────────────────────────────────
+# Added 2026-12-08. Firmware-sweep finding (lab-notes/vega-firmware-sweep-2026-12-08.md): the modern
+# VEGAPULS 6X radar level sensor (PROFINET + EtherNet/IP variants, firmware SW1077/SW1080, web-app
+# v1.1.18) serves an Angular single-page management UI. The PROFINET and EtherNet/IP builds ship a
+# BYTE-IDENTICAL web-app (SHA-256 a0c55cc1...), so one probe covers both. The one VEGA-distinctive,
+# firmware-verified marker served at "/" is the HTML title <title>VEGAPULS 6X</title>; the rest of
+# index.html is a generic Angular shell, except VEGA's own build fingerprint -- the SSR attribute
+# `data-beasties-container`, the `<app-root>` element, and the VEGA theme constant
+# `--primary-theme-color:#1678c3` in the inline <style>. The SPA carries no client-shipped secret
+# (verified: no credential/key/token; default device IP 192.168.0.110 is only a factory parameter).
+# Read-only: GET "/" only; no credentials, no writes. Identity/exposure only -- NOT a credential test.
+# Markers firmware-verified (web-app v1.1.18), not yet live-validated. Default port 443 (HTTPS) is not
+# firmware-confirmed; the check exposes default_port so an operator can point it at :80.
+_VEGA_6X_TITLE = ("<title>vegapuls 6x</title>", "vegapuls 6x")
+# VEGA-distinctive build markers (an SSR attribute + the VEGA theme constant). <app-root> is generic to
+# every Angular SPA, so it is recorded as supporting context only and never drives the confidence tier.
+_VEGA_DISTINCTIVE = ("data-beasties-container", "--primary-theme-color:#1678c3")
+
+
+def _vega_http_get(host: str, port: int, path: str, timeout: float):
+    """One unauthenticated HTTP(S) GET; TLS-wrapped on 443/8443. Returns the raw decoded
+    response (headers+body) or None."""
+    request = (f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ics-scanner\r\n"
+               "Accept: */*\r\nConnection: close\r\n\r\n").encode()
+    sock = None
+    data = b""
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        if port in (443, 8443):
+            import ssl as _ssl
+            sock = _ssl._create_unverified_context().wrap_socket(sock, server_hostname=host)
+        sock.sendall(request)
+        while len(data) < 32768:
+            try:
+                chunk = sock.recv(4096)
+            except _socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return data.decode("latin-1", "replace")
+
+
+def probe_vegapuls_6x_identity(host: str, port: int = 443, timeout: float = 5.0) -> FingerprintResult:
+    """Active VEGAPULS 6X radar web-identity probe. Reads the pre-auth SPA shell: GET "/". The
+    model-specific marker -- the served HTML title <title>VEGAPULS 6X</title> -- is REQUIRED for any
+    positive. Two accepted levels (low / high, the scanner's only confidence values): title corroborated
+    by at least one VEGA-distinctive build marker (data-beasties-container or the VEGA theme constant
+    #1678c3), both firmware-verified to co-occur in the real index.html -> 'high'; the title alone,
+    uncorroborated -> 'low'. No title -> 'none' (fail closed). The generic VEGA build shell WITHOUT the
+    model title is deliberately NOT a positive -- it is shared with sibling plics devices (e.g. VEGAMET
+    800), so a shell-only match would not confirm a VEGAPULS 6X. Read-only: no credentials, no writes.
+    Markers firmware-verified (web-app v1.1.18), not yet live-validated. Exposure/identity only -- the
+    SPA ships no secret; this is NOT a credential test. See the module note."""
+    resp = _vega_http_get(host, port, "/", timeout)
+    if resp is None:
+        return FingerprintResult(confidence="none", method="vegapuls_6x_unreachable")
+    low = resp.lower()
+    title = any(t in low for t in _VEGA_6X_TITLE)
+    distinct = sum(1 for m in _VEGA_DISTINCTIVE if m in low)
+    app_root = "<app-root>" in low
+    # The model title is required. The shared VEGA build shell alone (no title) is NOT accepted -- it
+    # does not distinguish a VEGAPULS 6X from a sibling plics device. high = title + >=1 corroborating
+    # VEGA build marker; low = title alone. (low/high are the scanner's only two confidence levels.)
+    if not title:
+        return FingerprintResult(confidence="none", method="vegapuls_6x_mismatch")
+    conf = "high" if distinct >= 1 else "low"
+    return FingerprintResult(
+        vendor="VEGA",
+        model="VEGAPULS 6X radar level sensor (PROFINET/EtherNet-IP)",
+        confidence=conf,
+        method="vegapuls_6x_web",
+        extra={"protocol": "vegapuls_6x_web", "port": port,
+               "title_match": title, "distinctive_markers": distinct, "app_root": app_root,
+               "note": "VEGAPULS 6X radar level sensor management web UI (Angular SPA; PROFINET / "
+                       "EtherNet/IP / Modbus-TCP). PROFINET and EtherNet/IP ship an identical web-app. "
+                       "Exposure/identity only -- the SPA carries no client-shipped credential or key. "
+                       "high = model title + a corroborating VEGA build marker; low = title alone; the "
+                       "build shell without the model title is NOT accepted (shared with sibling plics "
+                       "devices). Markers firmware-verified web-app v1.1.18, not yet live-validated."})
+
+
+# ── Robustel RobustOS router web-identity + documented-default advisory (TLS cert) ───────────────
+# Added 2026-12-01. Firmware-sweep finding: every RobustOS cellular router (R151x/R1520/R201x/R3000/
+# R5010/R5030/R1320/M1200) serves its management web UI over nginx HTTPS with a Robustel-CA-signed
+# certificate (issuer CN="Robustel CA"; subject O="GuangZhou Robustel Technologies Co., Limited",
+# CN="Web Server") — a deterministic, fleet-wide identity marker confirmed across 8 device families.
+# This probe reads ONLY the server's public TLS certificate (one handshake; no credentials, no login)
+# and, on a Robustel cert, reports the device plus the DOCUMENTED factory default admin/admin (the
+# admin account is UID 0 / root-equivalent). Identity + documented-default ADVISORY only — NOT a
+# credential test (RobustOS logs in via POST /action/weblogin; the active default-cred check is held
+# pending one live login-success capture, see candidate-robustel-robustos-admin-default-password).
+# The fleet-shared private-key compromise is a SEPARATE, undisclosed finding and is NOT surfaced here.
+def _robustel_peer_cert_der(host: str, port: int, timeout: float):
+    import socket as _s, ssl as _ssl
+    try:
+        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = _ssl.CERT_NONE
+        with _s.create_connection((host, port), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                return tls.getpeercert(binary_form=True)
+    except Exception:
+        return None
+
+
+def probe_robustel_robustos_identity(host: str, port: int = 443, timeout: float = 5.0) -> FingerprintResult:
+    """Robustel RobustOS router web-identity + documented-default advisory. Reads only the server's
+    public TLS certificate (one handshake; no credentials, no login attempt). A Robustel-CA-signed
+    web-server cert (issuer "Robustel CA" / subject org "GuangZhou Robustel Technologies")
+    deterministically identifies a RobustOS router; the result advises the DOCUMENTED factory default
+    admin/admin (admin = UID 0, root-equivalent; root itself locked). Identity + documented-default
+    advisory ONLY, not a credential test — the active default-cred check is held pending a live
+    login-success capture. 'high' when the as-shipped default cert is seen, 'low' on any other
+    Robustel-named cert. Fails closed. Markers firmware-derived (not live-validated)."""
+    der = _robustel_peer_cert_der(host, port, timeout)
+    if der is None:
+        return FingerprintResult(confidence="none", method="robustel_robustos_unreachable")
+    try:
+        from cryptography import x509
+        cert = x509.load_der_x509_certificate(der)
+        subj = cert.subject.rfc4514_string()
+        iss = cert.issuer.rfc4514_string()
+    except Exception:
+        return FingerprintResult(confidence="none", method="robustel_robustos_cert_parse_error")
+    if "robustel" not in (subj + " " + iss).lower():
+        return FingerprintResult(confidence="none", method="robustel_robustos_mismatch")
+    shipped = "robustel ca" in iss.lower() and "web server" in subj.lower()
+    return FingerprintResult(
+        vendor="Robustel",
+        model="RobustOS cellular router",
+        confidence="high" if shipped else "low",
+        method="robustel_robustos_tls",
+        extra={"protocol": "robustel_robustos_tls", "port": port,
+               "cert_subject": subj, "cert_issuer": iss, "default_cert": shipped,
+               "note": "Robustel RobustOS cellular router (management web UI, nginx HTTPS). DOCUMENTED "
+                       "factory default credential admin/admin; the 'admin' account is UID 0 "
+                       "(root-equivalent) and 'root' is locked, so an unchanged unit grants "
+                       "root-equivalent access with a published default -- verify it was changed. "
+                       "Identity + documented-default advisory only; NOT a credential test (RobustOS "
+                       "logs in via POST /action/weblogin). Markers firmware-derived."})
+
+
+# ── Open Automation Software (OAS) Platform identity (HTTP REST, /OASREST/v2) ─────────────────────
+# Added 2026-11-20. OAS Platform / OAS Engine is a networked .NET SCADA / IIoT data-broker (NOT device
+# firmware). Markers are FIRMWARE-VERIFIED (no live instance) from the OAS 22.03.0000 Linux build: the
+# REST API is served at the OAS-unique path `/OASREST/v2` (assembly OPCSystemsService.OASRESTv2.RESTAPI;
+# also `/OASREST/v2/ws/{token}` + `/OPCREST`), and the product string is "Open Automation Software".
+# Cisco Talos documented (2022-2023) that the REST API is reachable WITHOUT authentication
+# (CVE-2022-26833), so a benign unauthenticated GET of the REST base identifies the platform. This is an
+# exposure/identity fingerprint that feeds CVE correlation (the OAS Talos cluster via
+# candidate-cve-2022-26833-oas), NOT a credential test or exploit. Read-only: one GET of /OASREST/v2; no
+# credentials, no writes. Default OAS web/REST host port = TCP/58725 (CONFIRMED from the 22.03 install:
+# mcp_http_config.json binds http://localhost:58725/mcp, and the same Kestrel host serves /OASREST/v2);
+# operator-configurable, so the probe also matches whatever port it is given (TLS on 443/8443). The
+# separate OAS config/data port TCP/58727 (cleartext, CVE-2022-26077) is noted in the result but not
+# probed here.
+_OAS_REST_PATH = "/OASREST/v2"
+# Unauthenticated OAS identity endpoint (decompiled from OASEngineService.dll, OPCSystemsService.
+# OASRESTv2.RESTAPI): GET /OASREST/v2/webconfig/secureinfo returns exactly {"securePort":N,"enabled":b}
+# with NO credentials (it is mapped before auth and exempted from the Require-Secure-REST gate). When
+# plaintext REST is disabled, that gate instead returns a 403 whose body names "Require Secure REST".
+_OAS_SECUREINFO_PATH = "/OASREST/v2/webconfig/secureinfo"
+_OAS_MARKERS = ("open automation software", "oasrest", "/oasrest/v2", "oas engine")
+# OAS self-signed TLS certificate identity (decompiled from the 22.03 OASConfiguration client:
+# subject/issuer "CN=Open Automation Software@localhost/O=Open Automation Software"). When OAS TLS is
+# enabled on a port, the server presents this cert; the O/CN strings appear verbatim in the DER, so a
+# plain substring match on the cert bytes is a definitive OAS marker without a cert-parsing dependency.
+_OAS_CERT_MARKER = b"Open Automation Software"
+
+
+def _oas_cert_has_marker(host: str, port: int, timeout: float) -> bool:
+    """TLS handshake only (no application data sent): True when the server certificate carries the OAS
+    identity marker. Returns False on any connect/TLS failure (just 'not an OAS TLS endpoint here')."""
+    import ssl as _ssl_oas
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        ctx = _ssl_oas.SSLContext(_ssl_oas.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = _ssl_oas.CERT_NONE
+        sock = ctx.wrap_socket(sock, server_hostname=host)
+        der = sock.getpeercert(binary_form=True) or b""
+        return _OAS_CERT_MARKER in der
+    except OSError:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def probe_oas_identity(host: str, port: int = 58725, timeout: float = 5.0) -> FingerprintResult:
+    """Active Open Automation Software (OAS) Platform identity probe. Two read-only vectors, no
+    credentials, fail-closed: (1) a TLS handshake whose server cert carries O/CN "Open Automation
+    Software" is DEFINITIVE (when OAS TLS is enabled, incl. the config port TCP/58727); (2) otherwise an
+    unauthenticated GET of the firmware-known REST base /OASREST/v2 (unauth per CVE-2022-26833) with an
+    OAS marker (the OAS-unique path merely served, non-404, is a weaker positive). Feeds the OAS Talos
+    CVE cluster via candidate-cve-2022-26833-oas."""
+    if _oas_cert_has_marker(host, port, timeout):
+        return FingerprintResult(
+            vendor="Open Automation Software", model="OAS Platform (OAS Engine)",
+            firmware="unknown", confidence="high", method="oas_tls_cert",
+            extra={"protocol": "oas_tls", "port": port,
+                   "note": "server TLS cert O/CN 'Open Automation Software' (decompiled from the OAS "
+                           "config client) -> definitive OAS. Known-CVE cluster (Talos 2022-2023): "
+                           "CVE-2022-26833/26077/26303 + CVE-2023-31242/34998/34353/32615 -> "
+                           "candidate-cve-2022-26833-oas. Config/data port TCP/58727 is cleartext by "
+                           "default (CVE-2022-26077)."})
+    # (2) Definitive unauthenticated endpoint: GET /OASREST/v2/webconfig/secureinfo. Firmware-exact body
+    # {"securePort":N,"enabled":b}; or the "Require Secure REST" 403 when plaintext is disabled. No creds.
+    import re as _re_oas
+    si = _franklin_http_get(host, port, _OAS_SECUREINFO_PATH, timeout)
+    if si is not None:
+        low_si = si.lower()
+        if '"secureport"' in low_si and '"enabled"' in low_si:
+            pm = _re_oas.search(r'"secureport"\s*:\s*(\d+)', low_si)
+            return FingerprintResult(
+                vendor="Open Automation Software", model="OAS Platform (OAS Engine)",
+                firmware="unknown", confidence="high", method="oas_secureinfo",
+                extra={"protocol": "oas_rest", "port": port, "path": _OAS_SECUREINFO_PATH,
+                       "secure_port": pm.group(1) if pm else None,
+                       "note": "unauth GET /OASREST/v2/webconfig/secureinfo returns {securePort,enabled} "
+                               "(firmware-exact, OASEngineService.dll) -> definitive OAS. Talos cluster "
+                               "-> candidate-cve-2022-26833-oas; config port TCP/58727 cleartext "
+                               "(CVE-2022-26077)."})
+        if "require secure rest" in low_si or "plaintext rest is disabled" in low_si:
+            return FingerprintResult(
+                vendor="Open Automation Software", model="OAS Platform (OAS Engine)",
+                firmware="unknown", confidence="high", method="oas_secure_rest_disabled",
+                extra={"protocol": "oas_rest", "port": port, "path": _OAS_SECUREINFO_PATH,
+                       "note": "OAS 'Require Secure REST' 403 on plaintext (firmware-exact) -> definitive "
+                               "OAS; secure REST is on a separate HTTPS port. candidate-cve-2022-26833-oas."})
+    # (3) Weaker fallback: the OAS-unique REST base path + brand marker.
+    resp = _franklin_http_get(host, port, _OAS_REST_PATH, timeout)  # generic unauth HTTP(S) GET
+    if resp is None:
+        return FingerprintResult(confidence="none", method="oas_unreachable")
+    low = resp.lower()
+    brand = any(m in low for m in _OAS_MARKERS)
+    status = low.split("\r\n", 1)[0]
+    served = ("http/1." in status) and (" 404 " not in status) and ("http/1.1 404" not in status)
+    if not brand and not served:
+        return FingerprintResult(confidence="none", method="oas_mismatch")
+    import re as _re_oas
+    vm = _re_oas.search(r'"?version"?\s*[:=]\s*"?v?(\d+\.\d+(?:\.\d+){0,2})', low)
+    version = vm.group(1) if vm else "unknown"
+    return FingerprintResult(
+        vendor="Open Automation Software",
+        model="OAS Platform (OAS Engine)",
+        firmware=version,
+        confidence="high" if brand else "low",
+        method="oas_rest_identity",
+        extra={"protocol": "oas_rest", "port": port, "path": _OAS_REST_PATH, "brand": bool(brand),
+               "note": "OAS Platform REST API at /OASREST/v2 (firmware-verified), reachable unauth per "
+                       "CVE-2022-26833. Known-CVE cluster (Cisco Talos 2022-2023): CVE-2022-26833/26077/"
+                       "26303 + CVE-2023-31242/34998/34353/32615 -> candidate-cve-2022-26833-oas. Also "
+                       "check the OAS config/data port TCP/58727 (cleartext, CVE-2022-26077)."})
 
 
 # ── KNXnet/IP (building automation, UDP 3671) identity + discovery ───────────────────────────────
@@ -5441,13 +6570,658 @@ def probe_knxnet_identity(host: str, port: int = 3671, timeout: float = 5.0) -> 
     return res if res is not None else FingerprintResult(confidence="none", method="knxnet_no_parse")
 
 
+# ── MQTT-SN (MQTT for Sensor Networks, UDP 1884) — passive parser + active SEARCHGW probe ───────────
+# MQTT-SN v1.2 message framing: Length(1) | MsgType(1) | body; if the first Length octet is 0x01 the
+# length is instead the next two octets (big-endian) and MsgType follows at offset 3. The Length field
+# is the TOTAL message length (including itself), which gives a strong fail-closed consistency check.
+# ADVERTISE (0x00) and GWINFO (0x02) carry a 1-byte gateway id; SEARCHGW (0x01) is a tiny broadcast a
+# gateway answers with GWINFO. Message-type table from the OASIS MQTT-SN 1.2 spec.
+_MQTTSN_MSG_TYPES = {
+    0x00: "ADVERTISE", 0x01: "SEARCHGW", 0x02: "GWINFO", 0x04: "CONNECT", 0x05: "CONNACK",
+    0x06: "WILLTOPICREQ", 0x07: "WILLTOPIC", 0x08: "WILLMSGREQ", 0x09: "WILLMSG", 0x0A: "REGISTER",
+    0x0B: "REGACK", 0x0C: "PUBLISH", 0x0D: "PUBACK", 0x0E: "PUBCOMP", 0x0F: "PUBREC", 0x10: "PUBREL",
+    0x12: "SUBSCRIBE", 0x13: "SUBACK", 0x14: "UNSUBSCRIBE", 0x15: "UNSUBACK", 0x16: "PINGREQ",
+    0x17: "PINGRESP", 0x18: "DISCONNECT", 0x1A: "WILLTOPICUPD", 0x1B: "WILLTOPICRESP",
+    0x1C: "WILLMSGUPD", 0x1D: "WILLMSGRESP", 0x1E: "Encapsulated",
+}
+_MQTTSN_SEARCHGW = bytes([0x03, 0x01, 0x00])   # Length=3, MsgType=SEARCHGW(0x01), Radius=0
+
+
+def parse_mqttsn_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive MQTT-SN (OASIS v1.2) recognizer. Validates the Length field against the datagram length
+    (the Length octet — or the 3-byte extended form when it is 0x01 — counts the whole message) and the
+    MsgType against the known set. ADVERTISE/GWINFO expose the gateway id. The length-consistency plus a
+    valid MsgType, gated to UDP 1884, is a strong fail-closed signature."""
+    if len(payload) < 2:
+        return None
+    if payload[0] == 0x01:
+        if len(payload) < 4:
+            return None
+        total, mt_off = int.from_bytes(payload[1:3], "big"), 3
+    else:
+        total, mt_off = payload[0], 1
+    if total != len(payload) or total < 2:        # Length is the whole-message length
+        return None
+    msg_type = payload[mt_off]
+    if msg_type not in _MQTTSN_MSG_TYPES:
+        return None
+    name = _MQTTSN_MSG_TYPES[msg_type]
+    extra = {"protocol": "mqtt_sn", "mqttsn_msg": name}
+    model = f"MQTT-SN node ({name})"
+    if msg_type in (0x00, 0x02) and len(payload) > mt_off + 1:   # ADVERTISE/GWINFO gateway id
+        extra["mqttsn_gwid"] = payload[mt_off + 1]
+        model = "MQTT-SN gateway"
+    return FingerprintResult(vendor="unknown", model=model, confidence="high",
+                             method="mqttsn_passive", extra=extra)
+
+
+def probe_mqttsn_identity(host: str, port: int = 1884, timeout: float = 5.0) -> FingerprintResult:
+    """Active MQTT-SN identity probe: one SEARCHGW (a gateway answers with GWINFO). Read-only, no
+    CONNECT/PUBLISH/SUBSCRIBE. confidence='high' when the reply parses as MQTT-SN; 'none' otherwise."""
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(_MQTTSN_SEARCHGW, (host, port))
+        data, src = sock.recvfrom(512)
+        if src[0] != host:
+            return FingerprintResult(confidence="none", method="mqttsn_identity_stale_src")
+    except OSError:
+        return FingerprintResult(confidence="none", method="mqttsn_identity_unreachable")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    res = parse_mqttsn_frame(data)
+    if res is None:
+        return FingerprintResult(confidence="none", method="mqttsn_identity_mismatch")
+    return FingerprintResult(vendor=res.vendor, model=res.model, confidence="high",
+                             method="mqttsn_searchgw_reply", extra=res.extra)
+
+
 # Named active probes a `protocol_probe` fingerprint_precondition can reference (see
 # core/check.py's Check.fingerprint_matches and core/registry.py's load-time validation).
 # host/port -> FingerprintResult; confidence != "none" counts as a match.
+# ── DLMS/COSEM (IEC 62056) identity — WRAPPER over TCP 4059 ──
+# DLMS/COSEM is the dominant smart-metering application protocol (IEC 62056). Over TCP/UDP it uses the
+# IEC 62056-47 WRAPPER: version(2)=0x0001, source wPort(2), dest wPort(2), length(2), all big-endian,
+# then <length> bytes of DLMS APDU. Identity comes from a valid WRAPPER header wrapping a known DLMS
+# APDU tag (ACSE AARQ/AARE/RLRQ/RLRE, the xDLMS GET/SET/ACTION services, DataNotification,
+# ExceptionResponse). The active probe sends the canonical no-security, Logical-Name-referencing
+# Application Association Request (AARQ) with the public client SAP — a benign association handshake
+# that reads/writes no COSEM object — and confirms DLMS by a WRAPPER-framed AARE reply. All framing is
+# per the public IEC 62056 spec (DLMS UA Green Book). Identity only.
+_DLMS_WRAPPER_VERSION = 0x0001
+_DLMS_APDU_TAGS = ({0x05, 0x06, 0x0C, 0x0D, 0x0E, 0x0F, 0x60, 0x61, 0x62, 0x63, 0xD8, 0xD9}
+                   | set(range(0xC0, 0xD0)))         # ACSE + xDLMS GET/SET/ACTION/EventNotification + SN
+# Canonical no-security, LN-referencing AARQ (context 2.16.756.5.8.1.1) with the public client SAP 16,
+# framed in the WRAPPER. A standard association request, not vendor- or implementation-specific.
+_DLMS_AARQ_WRAPPER = bytes.fromhex(
+    "000100010010001f601da109060760857405080101be10040e01000000065f1f0400007e1f04b0")
+
+
+def _dlms_wrapper_apdu(payload: bytes) -> Optional[bytes]:
+    """Validate the IEC 62056-47 WRAPPER header (version 0x0001, length field matching the remaining
+    bytes exactly) and return the wrapped APDU, or None on any structural mismatch (fail-closed)."""
+    if len(payload) < 9 or struct.unpack_from(">H", payload, 0)[0] != _DLMS_WRAPPER_VERSION:
+        return None
+    length = struct.unpack_from(">H", payload, 6)[0]
+    if length == 0 or 8 + length != len(payload):
+        return None
+    return payload[8:]
+
+
+def parse_dlms_cosem_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive DLMS/COSEM recognizer over the IEC 62056-47 WRAPPER (TCP 4059). A valid WRAPPER header
+    (version 0x0001, exact length) wrapping a known DLMS APDU tag identifies a DLMS/COSEM endpoint —
+    most often a smart meter. Cross-vendor: confirms the PROTOCOL, not a vendor. None otherwise."""
+    apdu = _dlms_wrapper_apdu(payload)
+    if apdu is None or apdu[0] not in _DLMS_APDU_TAGS:
+        return None
+    return FingerprintResult(vendor="unknown", model="DLMS/COSEM endpoint (IEC 62056)", confidence="high",
+                             method="dlms_wrapper", extra={"protocol": "dlms", "apdu_tag": apdu[0]})
+
+
+def probe_dlms_cosem_identity(host: str, port: int = 4059, timeout: float = 5.0) -> FingerprintResult:
+    """Active DLMS/COSEM identity probe (WRAPPER over TCP 4059). Sends the canonical no-security,
+    LN-referencing AARQ with the public client SAP and confirms DLMS by a WRAPPER-framed reply carrying
+    an AARE (or any valid DLMS APDU tag). Identity only — a no-security association handshake that reads
+    and writes no COSEM object. confidence='high' on a WRAPPER+DLMS-APDU reply, 'none' otherwise."""
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        sock.sendall(_DLMS_AARQ_WRAPPER)
+        response = sock.recv(512)
+    except OSError:
+        return FingerprintResult(confidence="none", method="dlms_identity_unreachable")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    if not response:
+        return FingerprintResult(confidence="none", method="dlms_identity_no_response")
+    apdu = _dlms_wrapper_apdu(response)
+    if apdu is not None and apdu[0] in _DLMS_APDU_TAGS:
+        is_aare = apdu[0] == 0x61
+        return FingerprintResult(
+            vendor="unknown",
+            model="DLMS/COSEM meter (AARE)" if is_aare else "DLMS/COSEM endpoint (IEC 62056)",
+            confidence="high", method="dlms_aare" if is_aare else "dlms_wrapper",
+            extra={"protocol": "dlms", "apdu_tag": apdu[0]})
+    return FingerprintResult(confidence="none", method="dlms_identity_unverified")
+
+
+# ── Moxa NPort / MGate / switch UDP-4800 device discovery (Tier 2 active) ──
+# The Moxa "device search" broadcast. Request and response gate verified against Metasploit's
+# auxiliary/scanner/scada/moxa_discover.rb (read directly): the probe is the 8-byte literal
+# "\x01\x00\x00\x08\x00\x00\x00\x00" (byte 0 = function code 0x01 identify, byte 3 = payload length
+# 0x08), and a Moxa device replies with function code 0x81 (0x01|0x80), the Moxa OUI 00:90:e8 at
+# offset 14, and a total length of 24. Those three facts are all the module checks, and they are also
+# in the NPort protocol write-up and the Alturos discovery library. The module decodes no model / IP /
+# name, and no primary source documents those field offsets, so this records only what is verified:
+# the responding device is a Moxa unit and its MAC (the OUI plus the three bytes that follow it, i.e.
+# offsets 14..19 — a MAC's own first three bytes ARE the OUI). No fabricated fields.
+_MOXA_DISCOVER_REQUEST = b"\x01\x00\x00\x08\x00\x00\x00\x00"
+_MOXA_OUI = b"\x00\x90\xe8"
+
+
+def parse_moxa_discovery(data: bytes) -> Optional[FingerprintResult]:
+    """Parse a Moxa UDP-4800 device-discovery reply -> a Moxa device identity (vendor + MAC). Gate and
+    field positions are exactly those Metasploit's moxa_discover checks; see the block comment above."""
+    if len(data) != 24 or data[0] != 0x81 or data[14:17] != _MOXA_OUI:
+        return None
+    return FingerprintResult(
+        vendor="Moxa Technologies", model="Moxa device", confidence="medium",
+        method="moxa_discover", extra={"protocol": "moxa", "mac": data[14:20].hex(":")},
+    )
+
+
+# ── WS-Discovery (SOAP-over-UDP) ProbeMatch / Hello identity ──
+# WS-Discovery is SOAP-over-UDP multicast to 239.255.255.250:3702. A Probe (or an unsolicited Hello
+# a device multicasts when it joins) is answered with a ProbeMatches / Hello envelope whose ProbeMatch
+# (or Hello) element carries the device's EndpointReference (a urn:uuid), its Types (QNames), its
+# Scopes, and its XAddrs (service-description URLs). ONVIF IP cameras are the dominant device class and
+# encode model, friendly name and location in standard onvif:// scopes. Two namespace generations are
+# in the field and both are handled: OASIS WS-Discovery 1.1 (namespace http://docs.oasis-open.org/
+# ws-dd/ns/discovery/2009/01, used by ONVIF -- verified against the OASIS 1.1 spec) and the earlier
+# Microsoft WSDAPI 2005/04 (namespace http://schemas.xmlsoap.org/ws/2005/04/discovery, used by Windows
+# hosts and network printers -- verified against Microsoft's WSDAPI probe-message reference). The Probe
+# builders below emit both so devices of either generation answer; the parser matches either namespace.
+#
+# The response is UNTRUSTED network data, so it is parsed with bounded, namespace-prefix-agnostic regex
+# extraction of the handful of leaf elements that matter, NOT a full XML parser: Python's ElementTree
+# is documented as unsafe against hostile XML (entity-expansion / "billion laughs"), and pulling a few
+# well-known leaf tags out of one bounded UDP datagram needs no DOM. This sidesteps that attack surface
+# and adds no dependency. No field is fabricated: vendor stays "unknown" (no scope reliably carries it),
+# and the freeform ONVIF name/hardware scopes are recorded exactly as the device reported them.
+_WSD_NS_2009 = "docs.oasis-open.org/ws-dd/ns/discovery/2009/01"
+_WSD_NS_2005 = "schemas.xmlsoap.org/ws/2005/04/discovery"
+
+
+def _build_wsdiscovery_probe(ns_disc: str, ns_addr: str, action: str, to: str) -> bytes:
+    """Build a WS-Discovery match-all Probe SOAP envelope (no Types element -> matches every target,
+    per the spec) carrying a fresh urn:uuid MessageID. The discovery/addressing namespaces, the ad-hoc
+    To URN and the Probe Action differ between the OASIS 2009 and Microsoft 2005/04 generations."""
+    import uuid as _uuid
+    msg_id = f"urn:uuid:{_uuid.uuid4()}"
+    env = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"'
+        f' xmlns:a="{ns_addr}" xmlns:d="{ns_disc}">'
+        '<s:Header>'
+        f'<a:To>{to}</a:To>'
+        f'<a:Action>{action}</a:Action>'
+        f'<a:MessageID>{msg_id}</a:MessageID>'
+        '</s:Header>'
+        '<s:Body><d:Probe/></s:Body>'
+        '</s:Envelope>'
+    )
+    return env.encode("utf-8")
+
+
+def _build_wsdiscovery_probe_2009() -> bytes:
+    """OASIS WS-Discovery 1.1 (2009) Probe -- the generation ONVIF IP cameras use. Namespace, ad-hoc
+    To URN and Probe Action per docs.oasis-open.org/ws-dd/discovery/1.1/wsdd-discovery-1.1-spec.html."""
+    return _build_wsdiscovery_probe(
+        ns_disc="http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01",
+        ns_addr="http://www.w3.org/2005/08/addressing",
+        action="http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01/Probe",
+        to="urn:docs-oasis-open-org:ws-dd:ns:discovery:2009:01",
+    )
+
+
+def _build_wsdiscovery_probe_2005() -> bytes:
+    """Microsoft WSDAPI WS-Discovery 2005/04 Probe -- the generation Windows hosts and network printers
+    use. Namespace, To URN and Probe Action per Microsoft's WSDAPI probe-message reference."""
+    return _build_wsdiscovery_probe(
+        ns_disc="http://schemas.xmlsoap.org/ws/2005/04/discovery",
+        ns_addr="http://schemas.xmlsoap.org/ws/2004/08/addressing",
+        action="http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe",
+        to="urn:schemas-xmlsoap-org:ws:2005:04:discovery",
+    )
+
+
+def _wsd_text(tag: str, xml: str) -> Optional[str]:
+    """First inner text of <[prefix:]tag ...>...</[prefix:]tag>, namespace-prefix-agnostic. None if absent."""
+    m = re.search(r"<(?:\w+:)?" + tag + r"(?:\s[^>]*)?>(.*?)</(?:\w+:)?" + tag + r">", xml, re.S)
+    return m.group(1).strip() if m else None
+
+
+def _wsd_onvif_scope(scopes: str, kind: str) -> Optional[str]:
+    """Pull one onvif://www.onvif.org/<kind>/<value> scope value (percent-decoded). ONVIF encodes
+    hardware model, friendly name, type and location in these standard scope URIs."""
+    m = re.search(r"onvif://www\.onvif\.org/" + kind + r"/([^\s<]+)", scopes)
+    if not m:
+        return None
+    from urllib.parse import unquote
+    return unquote(m.group(1)).strip() or None
+
+
+def parse_wsdiscovery_probematch(data: bytes) -> Optional[FingerprintResult]:
+    """Parse a WS-Discovery ProbeMatches / Hello SOAP response -> device identity (endpoint uuid,
+    service XAddrs URLs, Types, Scopes; ONVIF model/name/location when present). Returns None unless the
+    datagram is a WS-Discovery discovery message (one of the two discovery namespaces + a ProbeMatch or
+    Hello element) that actually carries an endpoint or an XAddrs. Bye (a departure, not an identity) and
+    empty ProbeMatches are rejected. Namespace-agnostic (handles both the 2009 and 2005/04 generations)."""
+    if not data or len(data) > 65535:
+        return None
+    xml = data.decode("utf-8", "replace")
+    if _WSD_NS_2009 not in xml and _WSD_NS_2005 not in xml:
+        return None
+    if "ProbeMatch" not in xml and "Hello" not in xml:
+        return None
+    xaddrs = _wsd_text("XAddrs", xml)
+    endpoint = _wsd_text("Address", xml)      # EndpointReference/Address -> stable urn:uuid identity
+    if not (endpoint or xaddrs):
+        return None                           # a contentless envelope (e.g. empty ProbeMatches) is no device
+    types = _wsd_text("Types", xml)
+    scopes = _wsd_text("Scopes", xml) or ""
+    name = _wsd_onvif_scope(scopes, "name")
+    hardware = _wsd_onvif_scope(scopes, "hardware")
+    location = _wsd_onvif_scope(scopes, "location")
+    extra = {"protocol": "wsdiscovery"}
+    for key, val in (("xaddrs", xaddrs), ("types", types), ("scopes", scopes or None),
+                     ("endpoint", endpoint), ("onvif_name", name), ("onvif_location", location)):
+        if val:
+            extra[key] = val
+    return FingerprintResult(
+        vendor="unknown", model=hardware or "unknown", confidence="high",
+        method="wsdiscovery_probematch", extra=extra,
+    )
+
+
+# ── SSDP (UPnP) M-SEARCH response / NOTIFY announce identity ──
+# SSDP is HTTP-over-UDP multicast to 239.255.255.250:1900 (UPnP Device Architecture). A control point
+# sends an M-SEARCH; each matching device replies with a unicast "HTTP/1.1 200 OK" whose headers carry
+# ST (the matched target type), USN (the unique service name, a uuid-bearing id), LOCATION (the device
+# description URL) and SERVER (an OS/UPnP/product banner). Devices also announce unsolicited with
+# "NOTIFY * HTTP/1.1" + "NTS: ssdp:alive"; this parser accepts both so a future passive listener can
+# reuse it. Header names are case-insensitive. SERVER is a freeform banner, recorded as reported and
+# never mined into a vendor claim. Port 1900 and the header set are per the UPnP Device Architecture
+# (the expired 1999 SSDP draft predates the IANA port assignment); see the M-SEARCH builder below.
+# ST ssdp:all discovers every device/service; MX 2 bounds each device's random reply delay to <=2s. No
+# USER-AGENT is sent -- none is required, and omitting it keeps the operator's identity off the wire.
+_SSDP_MSEARCH_REQUEST = (
+    "M-SEARCH * HTTP/1.1\r\n"
+    "HOST: 239.255.255.250:1900\r\n"
+    'MAN: "ssdp:discover"\r\n'
+    "MX: 2\r\n"
+    "ST: ssdp:all\r\n"
+    "\r\n"
+).encode("ascii")
+
+
+def parse_ssdp_response(data: bytes) -> Optional[FingerprintResult]:
+    """Parse an SSDP M-SEARCH 200-OK response or an ssdp:alive NOTIFY -> device identity (USN/uuid,
+    device-or-service type, description LOCATION, SERVER banner). None unless the datagram is a valid
+    SSDP message carrying both a USN and a target type (ST on a response, NT on a NOTIFY); an
+    ssdp:byebye NOTIFY (a departure) is rejected. Nothing is fabricated: vendor/model stay "unknown"
+    and the freeform SERVER banner is recorded raw."""
+    if not data or len(data) > 65535:
+        return None
+    text = data.decode("latin-1", "replace")
+    lines = text.split("\r\n") if "\r\n" in text else text.split("\n")
+    if not lines:
+        return None
+    start = lines[0].strip().upper()
+    is_response = start.startswith("HTTP/1")
+    is_notify = start.startswith("NOTIFY ")
+    if not (is_response or is_notify):
+        return None
+    headers: dict = {}
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        headers[key.strip().lower()] = val.strip()
+    usn = headers.get("usn")
+    target = headers.get("st") or headers.get("nt")   # ST on a search response, NT on a NOTIFY announce
+    if not usn or not target:
+        return None
+    if is_notify and headers.get("nts", "").lower() != "ssdp:alive":
+        return None
+    extra = {"protocol": "ssdp", "usn": usn, "st": target}
+    if headers.get("location"):
+        extra["location"] = headers["location"]
+    if headers.get("server"):
+        extra["server"] = headers["server"]
+    m = re.search(r"uuid:([0-9a-fA-F-]+)", usn)
+    if m:
+        extra["uuid"] = m.group(1)
+    return FingerprintResult(
+        vendor="unknown", model="unknown", confidence="high",
+        method=("ssdp_notify" if is_notify else "ssdp_msearch"), extra=extra,
+    )
+
+
+# ── Moxa MXIO_V3 agent (ioLogik 2500) identity — TCP 10124 ──
+# Moxa's proprietary MXIO_V3 agent (SDK MXIO_V3_2500) serves TCP 10124 on the ioLogik 2500 remote-I/O
+# RTU family. Every frame, both directions, is [message] + CRC16-LE(message): the trailer is a standard
+# Modbus RTU CRC-16 over the WHOLE message (ground-truth-confirmed against the vendor SDK — see
+# lab-notes/moxa-mxio-v3-wire-format.md + _guides/moxa-mxio-v3.md). The client opens with a fixed
+# SendClientTypeToDevice handshake BEFORE any credential; this probe sends exactly that benign pre-login
+# handshake and confirms MXIO_V3 by the device's reply — the 'DAC?' magic and/or a valid trailing Modbus
+# CRC-16 (the protocol's defining integrity gate), which does not depend on the (unpinned) ACK field
+# semantics. It does NOT attempt the documented admin/moxa default login — that is a separate,
+# destructive concern. Identity only; reads no credential, writes no I/O.
+def _modbus_crc16(data: bytes) -> int:
+    """Standard Modbus RTU CRC-16 (reflected, poly 0xA001, init 0xFFFF). Returned as an int; callers
+    append struct.pack('<H', ...) for the little-endian trailer."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if (crc & 1) else (crc >> 1)
+    return crc
+
+
+_MXIO_V3_MAGIC = b"DAC?"
+# Captured SendClientTypeToDevice message (13 bytes, pre-CRC): magic + unpinned + TID=0 + opcode 0x01.
+# The handshake = this message + its Modbus CRC-16; _modbus_crc16 reproduces the captured 0xCEF5 trailer.
+_MXIO_V3_HS_MSG = bytes.fromhex("4441433f0001070000008c7701")
+_MXIO_V3_HANDSHAKE = _MXIO_V3_HS_MSG + struct.pack("<H", _modbus_crc16(_MXIO_V3_HS_MSG))
+
+
+def probe_mxio_v3_identity(host: str, port: int = 10124, timeout: float = 5.0) -> FingerprintResult:
+    """Active Moxa MXIO_V3 identity probe (TCP 10124). Sends the benign pre-credential
+    SendClientTypeToDevice handshake and confirms MXIO_V3 by the reply's 'DAC?' magic or a valid trailing
+    Modbus CRC-16. confidence='high' on either; 'none' on no/unverified response or unreachable. Does NOT
+    log in. See the section comment above for sourcing and the safety rationale."""
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect((host, port))
+        sock.sendall(_MXIO_V3_HANDSHAKE)
+        response = sock.recv(256)
+    except OSError:
+        return FingerprintResult(confidence="none", method="mxio_v3_identity_unreachable")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    if not response:
+        return FingerprintResult(confidence="none", method="mxio_v3_identity_no_response")
+    if response[:4] == _MXIO_V3_MAGIC:
+        return FingerprintResult(vendor="Moxa", model="ioLogik 2500 (MXIO_V3 agent)", confidence="high",
+                                 method="mxio_v3_handshake_ack", extra={"protocol": "mxio_v3"})
+    if len(response) >= 3 and _modbus_crc16(response[:-2]) == int.from_bytes(response[-2:], "little"):
+        return FingerprintResult(vendor="Moxa", model="ioLogik 2500 (MXIO_V3 agent)", confidence="high",
+                                 method="mxio_v3_crc_ack", extra={"protocol": "mxio_v3"})
+    return FingerprintResult(confidence="none", method="mxio_v3_identity_unverified")
+
+
+def parse_mxio_v3_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Passive Moxa MXIO_V3 recognizer (TCP 10124). Keys on the 'DAC?' magic that opens the client's
+    SendClientTypeToDevice handshake; when a full frame is present its trailing Modbus CRC-16 is verified
+    as corroboration (extra['crc_ok']). Moxa ioLogik 2500. Returns None without the magic (fail-closed)."""
+    if len(payload) < 6 or payload[:4] != _MXIO_V3_MAGIC:
+        return None
+    extra = {"protocol": "mxio_v3"}
+    if _modbus_crc16(payload[:-2]) == int.from_bytes(payload[-2:], "little"):
+        extra["crc_ok"] = True
+    return FingerprintResult(vendor="Moxa", model="ioLogik 2500 (MXIO_V3 agent)", confidence="high",
+                             method="mxio_v3", extra=extra)
+
+
+# Lantronix LDP / "77FEh" active identity probe (UDP 30718) — added 2026-12-24 to stand up Lantronix
+# device-server coverage (ICSA build-queue sweep; three 2026 advisories recur against this vendor:
+# ICSA-26-069-02, ICSA-26-272-01, ICSA-26-351-05 — EDS3000PS/EDS5000/G520 families). Lantronix's own
+# user guides (EDS3000 PMD-00010, EDS5000 PMD-00226) document UDP 30718 (0x77FE) as the LDP "query
+# port" that answers DeviceInstaller/Lantronix-Provisioning-Manager auto-discovery, so the responder's
+# existence on these families is vendor-confirmed, not inferred.
+#
+# Wire format NOT reverse-engineered or recalled here — taken from the public NSE library
+# lantronix77feh.lua by Vlatko Kosturjak (nmap-dev 2014-06-16 "Lantronix 77FEh library and sample
+# script"; companion tool github.com/kost/lantronix-witchcraft), fetched and read this pass. That
+# library defines three read queries, each answered by a reply whose header echoes (query code + 1):
+#   0x000000F4 (RCR)   -> 32-byte reply, header 0x000000F5 (version string at offset 17)
+#   0x000000F6 (INF)   -> 30-byte reply, header 0x000000F7 (device type @ bytes 9-11, MAC @ bytes 25-30)
+#   0x000000F8 (SETUP) -> 124-byte reply, header 0x000000F9 (carries the device's "simple password")
+# This probe sends ONLY the INF query (0x000000F6): it returns device type + MAC (identity) and nothing
+# sensitive. The SETUP/0xF8 query is deliberately NOT sent — it would pull the device's stored password
+# off the wire, which is neither needed for identification nor something a benign identity probe should
+# do. No set/reset command (the witchcraft tool's -R/-E/-S/-F) is implemented or sent; this is read-only.
+# A well-formed 0x000000F7 header on a >=30-byte UDP reply to the 0xF6 query is the positive — the same
+# exact-structured-reply bar probe_cisco_smi_identity uses; silence, short, or wrong-header replies are
+# all confidence="none" (fail-closed, per probe_snmp_identity's precedent).
+_LANTRONIX_LDP_PORT = 30718
+_LANTRONIX_LDP_INF_QUERY = b"\x00\x00\x00\xf6"
+_LANTRONIX_LDP_INF_REPLY_HEADER = b"\x00\x00\x00\xf7"
+
+
+def probe_lantronix_identity(host: str, port: int = _LANTRONIX_LDP_PORT,
+                             timeout: float = 5.0) -> FingerprintResult:
+    """Active Lantronix LDP ("77FEh") identity probe: one UDP INF query (0x000000F6) to port 30718.
+    confidence='high' only on a well-formed reply (>=30 bytes, header 0x000000F7) — a Lantronix LDP
+    responder, since 77FEh is a Lantronix-proprietary discovery protocol. Extracts device type (bytes
+    9-11) and MAC (bytes 25-30, OUI looked up for corroboration). Read-only: sends only the INF query,
+    never the SETUP/0xF8 password-bearing query and no set/reset command."""
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(_LANTRONIX_LDP_INF_QUERY, (host, port))
+        try:
+            data, _ = sock.recvfrom(1024)
+        except OSError:
+            return FingerprintResult(confidence="none", method="lantronix_identity_no_response")
+    except OSError:
+        return FingerprintResult(confidence="none", method="lantronix_identity_unreachable")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    if len(data) < 30 or data[0:4] != _LANTRONIX_LDP_INF_REPLY_HEADER:
+        return FingerprintResult(confidence="none", method="lantronix_identity_no_match")
+
+    devtype_hex = data[8:11].hex()
+    mac = ":".join(f"{b:02X}" for b in data[24:30])
+    oui_vendor = lookup_oui(mac)
+    return FingerprintResult(
+        vendor="Lantronix",
+        confidence="high",
+        method="lantronix_77feh_inf",
+        extra={"devtype": devtype_hex, "mac": mac, "oui_vendor": oui_vendor},
+    )
+
+
+# Digi ADDP (Advanced Device Discovery Protocol) active identity probe (UDP 2362) — added 2026-12-24
+# alongside the Lantronix LDP probe, same ICSA build-queue sweep. ICSA-26-188-07 covers Digi
+# PortServer TS / Digi One SP / Digi One IA device servers, and Digi had no identity probe at all
+# (checks/http/digi-*-default-creds.yaml are gated on vendor "Digi International" with nothing to
+# produce it — see that file's own note). ADDP is Digi's documented discovery protocol on UDP 2362;
+# Digi's own KB and the Digi One/PortServer TS user guide (92000305_E) list ADDP for these devices,
+# and the reference tool below records live ADDP replies from PortServer TS and Digi One SP
+# specifically (PortServer *II* is the exception that answers only SNMP, not ADDP — not this advisory).
+#
+# Wire format NOT recalled — taken from the public GPLv3 reference implementation severach/addp
+# (addp.pl, github.com/severach/addp), read this pass. Header: 4-byte magic ("DIGI"), 16-bit BE
+# packet type, 16-bit BE payload length, then payload. The discovery request is magic + type 0x0001
+# (DISCOVERY_REQUEST) + a 6-byte target MAC; all-FF (ff ff ff ff ff ff) means "query this unit". The
+# response is magic + type 0x0002 (DISCOVERY_RESPONSE) + a TLV body (opcode:1, length:1, data), whose
+# field opcodes include 0x01=MAC, 0x02=IP, 0x04=name, 0x08=firmware, 0x0D=hardware name.
+# This probe sends ONLY the discovery request (0x0001). It deliberately never sends the
+# state-changing ADDP packets the protocol also defines — STATIC_NETCONFIG (0x0003), REBOOT (0x0005),
+# or DHCP (0x0007) — which would reconfigure or reboot the device. Read-only identity. A well-formed
+# "DIGI"+0x0002 reply is the positive (fail-closed otherwise), same bar as the other probes here.
+_DIGI_ADDP_PORT = 2362
+_DIGI_ADDP_MAGIC = b"DIGI"
+_DIGI_ADDP_DISCOVERY_REQUEST = b"DIGI" + b"\x00\x01" + b"\x00\x06" + b"\xff\xff\xff\xff\xff\xff"
+_DIGI_ADDP_DISCOVERY_RESPONSE_TYPE = b"\x00\x02"
+_DIGI_ADDP_OPCODE_MAC = 0x01
+_DIGI_ADDP_OPCODE_NAME = 0x04
+_DIGI_ADDP_OPCODE_FIRMWARE = 0x08
+_DIGI_ADDP_OPCODE_HWNAME = 0x0D
+
+
+def probe_digi_addp_identity(host: str, port: int = _DIGI_ADDP_PORT,
+                             timeout: float = 5.0) -> FingerprintResult:
+    """Active Digi ADDP identity probe: one UDP discovery request (magic 'DIGI', type 0x0001, all-FF
+    target MAC) to port 2362. confidence='high' only on a well-formed reply (magic 'DIGI', type
+    0x0002 DISCOVERY_RESPONSE) — a Digi device server, since ADDP is Digi-proprietary. Parses the TLV
+    body for MAC (0x01), firmware (0x08), hardware name (0x0D) and device name (0x04). Read-only:
+    sends only the discovery request, never the ADDP netconfig/reboot/DHCP packets."""
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(_DIGI_ADDP_DISCOVERY_REQUEST, (host, port))
+        try:
+            data, _ = sock.recvfrom(2048)
+        except OSError:
+            return FingerprintResult(confidence="none", method="digi_addp_identity_no_response")
+    except OSError:
+        return FingerprintResult(confidence="none", method="digi_addp_identity_unreachable")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    if len(data) < 8 or data[0:4] != _DIGI_ADDP_MAGIC or data[4:6] != _DIGI_ADDP_DISCOVERY_RESPONSE_TYPE:
+        return FingerprintResult(confidence="none", method="digi_addp_identity_no_match")
+
+    # Walk the TLV body (opcode:1, length:1, value:length) starting after the 8-byte header.
+    extra: dict = {}
+    i = 8
+    while i + 2 <= len(data):
+        opcode = data[i]
+        length = data[i + 1]
+        value = data[i + 2:i + 2 + length]
+        if len(value) < length:
+            break
+        if opcode == _DIGI_ADDP_OPCODE_MAC and length == 6:
+            extra["mac"] = ":".join(f"{b:02X}" for b in value)
+        elif opcode == _DIGI_ADDP_OPCODE_FIRMWARE:
+            extra["firmware"] = value.decode("ascii", errors="replace").rstrip("\x00")
+        elif opcode == _DIGI_ADDP_OPCODE_HWNAME:
+            extra["hw_name"] = value.decode("ascii", errors="replace").rstrip("\x00")
+        elif opcode == _DIGI_ADDP_OPCODE_NAME:
+            extra["name"] = value.decode("ascii", errors="replace").rstrip("\x00")
+        i += 2 + length
+
+    if extra.get("mac"):
+        extra["oui_vendor"] = lookup_oui(extra["mac"])
+    return FingerprintResult(
+        vendor="Digi International",
+        confidence="high",
+        method="digi_addp_discovery_response",
+        extra=extra,
+    )
+
+
+# Tycon Systems TPDIN identity probe via the Microchip "Announce" protocol (UDP 30303) — added
+# 2026-12-24 to re-arm the Tycon TPDIN candidate (ICSA-26-351-09 / -246-08 / -202-01) after a firmware
+# sidecar sweep of the Tycon firmware ingest produced a served marker (lab-notes/
+# tycon-firmware-sweep-2026-12-24.md). Tycon's TPDIN power controllers run Microchip's TCP/IP stack
+# "Announce" responder on UDP 30303; Tycon's own "Discovery Tool" (a stock Microchip TCPIP Discoverer)
+# broadcasts a fixed query and the device replies with its config, including its model name.
+#
+# Wire format VERIFIED from the sweep's own extracted bytes this pass (not recalled, not taken on the
+# subagent's word): the query literal "Discovery: Who is out there?" + NUL + LF is in the tool's
+# TcpIpDiscoverTool.class (both v2.3 and v2.7), the destination port 30303 is the sipush 0x765F operand
+# (11 76 5f) in that class's bytecode, and the model strings "TPDIN-SC48-20-V3" / "TPDIN-Monitor-WEB2"
+# / "TPDIN-Monitor-WEB3" are present in the decoded device firmware (hex images). On the wire the
+# class-file modified-UTF-8 NUL (C0 80) collapses to a single 0x00 under getBytes("UTF-8").
+#
+# POSITIVE = a UDP/30303 Announce reply whose bytes contain the ASCII marker "TPDIN" (the Tycon model
+# prefix, firmware-confirmed and unique to Tycon). This matches the firmware-confirmed model literal as
+# a substring rather than parsing the reply's exact byte offsets (which were NOT independently verified
+# here) — so it never false-positives (nothing but a Tycon TPDIN puts "TPDIN" in a 30303 reply) and
+# fails safe (no marker -> confidence none). Read-only: sends only the discovery query, no config write.
+_TYCON_ANNOUNCE_PORT = 30303
+_TYCON_ANNOUNCE_QUERY = b"Discovery: Who is out there?\x00\x0a"
+_TYCON_TPDIN_MARKER = b"tpdin"
+
+
+def probe_tycon_tpdin_identity(host: str, port: int = _TYCON_ANNOUNCE_PORT,
+                               timeout: float = 5.0) -> FingerprintResult:
+    """Active Tycon TPDIN identity probe: one UDP Microchip "Announce" discovery query to port 30303.
+    confidence='high' only when the reply contains the ASCII "TPDIN" model marker (unique to Tycon,
+    firmware-confirmed) — reports the full model token found. Read-only: sends only the discovery
+    query, never any config-write Announce command."""
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(_TYCON_ANNOUNCE_QUERY, (host, port))
+        try:
+            data, _ = sock.recvfrom(2048)
+        except OSError:
+            return FingerprintResult(confidence="none", method="tycon_tpdin_identity_no_response")
+    except OSError:
+        return FingerprintResult(confidence="none", method="tycon_tpdin_identity_unreachable")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    idx = data.lower().find(_TYCON_TPDIN_MARKER)
+    if idx < 0:
+        return FingerprintResult(confidence="none", method="tycon_tpdin_identity_no_marker")
+
+    # Capture the model token around the marker (printable ASCII run), for the finding detail.
+    start = idx
+    while start > 0 and 0x20 <= data[start - 1] < 0x7f:
+        start -= 1
+    end = idx
+    while end < len(data) and 0x20 <= data[end] < 0x7f:
+        end += 1
+    model = data[start:end].decode("ascii", errors="replace").strip()
+    return FingerprintResult(
+        vendor="Tycon Systems",
+        model=model or "TPDIN",
+        confidence="high",
+        method="tycon_microchip_announce",
+        extra={"model": model},
+    )
+
+
 PROTOCOL_PROBES = {
     "geoscada_soap_unauth_query": probe_geoscada_soap_unauth_query,
     "geoscada_webx_identity": probe_geoscada_webx_identity,
     "franklin_fueling_web_identity": probe_franklin_fueling_web_identity,
+    "prominent_taco_web_identity": probe_prominent_taco_web_identity,
+    "isco_signature_identity": probe_isco_signature_identity,
+    "grundfos_cim500_identity": probe_grundfos_cim500_identity,
+    "vegapuls_6x_identity": probe_vegapuls_6x_identity,
+    "robustel_robustos_identity": probe_robustel_robustos_identity,
+    "oas_identity": probe_oas_identity,
     "robotis_motion_identity": probe_robotis_motion_identity,
     "milesight_router_identity": probe_milesight_router_identity,
     "microhawk_weblink_identity": probe_microhawk_weblink_identity,
@@ -5471,6 +7245,7 @@ PROTOCOL_PROBES = {
     "indusoft_tcp_identity": probe_indusoft_tcp_identity,
     "galil_identity": probe_galil_identity,
     "mqtt_identity": probe_mqtt_identity,
+    "mqttsn_identity": probe_mqttsn_identity,
     "cisco_smi_identity": probe_cisco_smi_identity,
     "amx_icsp_identity": probe_amx_icsp_identity,
     "tftp_identity": probe_tftp_identity,
@@ -5489,9 +7264,14 @@ PROTOCOL_PROBES = {
     "iec61850_mms_identity": probe_iec61850_mms_identity,
     "hartip_identity": probe_hartip_identity,
     "crimson_identity": probe_crimson_identity,
+    "sixnet_bluetree_identity": probe_sixnet_bluetree_identity,
+    "sixnet_gateway_identity": probe_sixnet_gateway_identity,
     "beckhoff_ads_identity": probe_beckhoff_ads_identity,
     "ge_srtp_identity": probe_ge_srtp_identity,
     "coap_identity": probe_coap_identity,
+    "lwm2m_identity": probe_lwm2m_identity,
+    "mxio_v3_identity": probe_mxio_v3_identity,
+    "dlms_cosem_identity": probe_dlms_cosem_identity,
     "amqp_identity": probe_amqp_identity,
     "ntcip_identity": probe_ntcip_identity,
     "lxi_vxi11_identity": probe_lxi_vxi11_identity,
@@ -5502,7 +7282,11 @@ PROTOCOL_PROBES = {
     "atg_tls350_identity": probe_atg_tls350_identity,
     "hsms_identity": probe_hsms_identity,
     "codesys_gateway": probe_codesys_gateway,
+    "codesys_v2_identity": probe_codesys_v2_identity,
     "factorytalk_rna_identity": probe_factorytalk_rna_identity,
+    "lantronix_identity": probe_lantronix_identity,
+    "digi_addp_identity": probe_digi_addp_identity,
+    "tycon_tpdin_identity": probe_tycon_tpdin_identity,
 }
 
 # OPC Classic (DCOM/MS-RPC, tcp/135) discovery probes live in core/dcom.py; registered here after
@@ -5533,6 +7317,19 @@ PROBE_NOTES: dict = {
     "crestron_cip_identity": ("Benign: connects and reads the processor's unsolicited greeting; sends "
                               "no panel registration or join values. SCIP/TLS devices (port 41796) will "
                               "not answer on 41794."),
+    "lantronix_identity": ("Lantronix LDP discovery (UDP 30718): sends only the read-only INF query "
+                           "(0x77FE / 0x000000F6) and reads the device type + MAC from the reply. It "
+                           "deliberately never sends the SETUP/0xF8 query, which would return the "
+                           "device's configured password."),
+    "digi_addp_identity": ("Digi ADDP discovery (UDP 2362): sends only the read-only discovery request "
+                           "(magic \"DIGI\", type 0x0001) and parses MAC/firmware/model from the reply. "
+                           "It deliberately never sends the ADDP network-config, reboot, or DHCP "
+                           "commands."),
+    "tycon_tpdin_identity": ("Microchip TCP/IP-stack \"Announce\" discovery (UDP 30303): sends the one "
+                             "read-only query 'Discovery: Who is out there?' that Tycon's own Discovery "
+                             "Tool uses, no config-write Announce command. Confirms only when the reply "
+                             "carries the Tycon \"TPDIN\" model marker (TPDIN-SC48-20 / Monitor-WEB2/WEB3). "
+                             "Other Microchip-Announce devices may answer the query without matching."),
 }
 
 

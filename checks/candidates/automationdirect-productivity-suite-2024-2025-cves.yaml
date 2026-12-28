@@ -20,6 +20,7 @@
 check_id: candidate-automationdirect-productivity-suite-2024-2025-cves
 protocol: unknown
 cve_id: CVE-2024-23601
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (9.8 CRITICAL)"
 disclosure_status: public
 confidence: low
 fingerprint_precondition:
@@ -34,3 +35,9 @@ description: >
   unauthenticated-reachable PLC simulator, weak password-recovery, permission errors). Real and
   severe, but wrong vulnerability class for a default-credentials sweep — flagged for a future
   Milestone 4 (curated public CVE set) pass.
+out_of_scope_reference:
+  category: client-software
+  reason: >-
+    Vulnerability is in PC/engineering/design software, not a device network service; icsScanner
+    probes device services over the wire and cannot see or reach this component. Parked by design
+    (scope audit 2026-12-13), not "not built yet".

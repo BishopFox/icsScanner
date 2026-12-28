@@ -1,0 +1,74 @@
+name: Release
+
+# Cut a GitHub Release (sdist + wheel attached) when a vX.Y.Z tag is pushed. No package index is
+# published — this builds artifacts and attaches them to a GitHub Release only (see ROADMAP.md
+# "Release engineering"). The version is single-sourced from icsscanner.VERSION and this job fails
+# if the pushed tag does not match it.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write   # needed to create the GitHub Release
+
+jobs:
+  release:
+    name: build + publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install + run the test suite
+        run: |
+          python -m pip install --upgrade pip build
+          pip install -e ".[full]"
+          bash scripts/run_tests.sh -q
+
+      - name: Verify the tag matches icsscanner.VERSION
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          ver="$(python -c 'import icsscanner; print(icsscanner.VERSION)')"
+          if [ "$tag" != "$ver" ]; then
+            echo "tag $GITHUB_REF_NAME does not match icsscanner.VERSION ($ver)" >&2
+            exit 1
+          fi
+
+      - name: Build sdist + wheel
+        run: python -m build
+
+      - name: Build the detection-content pack
+        # Bundle the generated rule packs when the rule-gen tooling is available; otherwise ship a
+        # checks-only pack. `content update` installs this asset from the release.
+        run: python scripts/build_content_pack.py --with-rules || python scripts/build_content_pack.py
+
+      - name: Extract release notes from CHANGELOG
+        run: |
+          python - "${GITHUB_REF_NAME#v}" <<'PY' > RELEASE_NOTES.md
+          import sys
+          want = sys.argv[1]
+          out, grab = [], False
+          for line in open("CHANGELOG.md", encoding="utf-8"):
+              if line.startswith("## ["):
+                  if grab:
+                      break
+                  grab = line.startswith(f"## [{want}]")
+                  continue
+              if grab:
+                  out.append(line)
+          body = "".join(out).strip() or f"icsScanner {want}"
+          print(body)
+          PY
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/*.whl dist/*.tar.gz dist/content/content-pack-*.tar.gz \
+            --title "icsScanner ${GITHUB_REF_NAME#v}" \
+            --notes-file RELEASE_NOTES.md

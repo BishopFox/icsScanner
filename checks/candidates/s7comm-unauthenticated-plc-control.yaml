@@ -1,0 +1,56 @@
+# Candidate stub -- detection-only, NOT executable (no `kind`, no fingerprint_precondition, no
+# probe). Carries `detection_hints:` for detection-gen only, per the "CANDIDATES WITH HINTS"
+# convention in detection-gen/core/check_loader.py. No active probe exists or is planned: stopping a
+# PLC or invoking a program-control service against a live controller is a safety-critical action,
+# outside this project's safety posture.
+#
+# Protocol-level characteristic of classic S7comm. Function 0x29 PLC Stop halts the CPU; function
+# 0x28 PI-Service invokes program-control services (start/stop, copy RAM to ROM, module insert/
+# delete, memory compress). Neither is authenticated at the application layer. Stopping the CPU of a
+# running process is the classic S7 availability attack.
+#
+# Function codes verified verbatim in the Wireshark S7comm dissector (packet-s7comm.c,
+# param_functionnames): 0x28 "PI-Service", 0x29 "PLC Stop". (The PI-service name strings such as
+# P_PROGRAM were not verified against the source and are deliberately NOT part of the byte pattern;
+# the detection anchors on the function-code bytes, which are confirmed.)
+#
+# Byte-pattern derivation: same TPKT + COTP DT + S7 header framing as the Write Var candidate; the
+# function code sits 8 bytes past the 0x32 0x01 (protocol id + ROSCTR Job) header start.
+
+check_id: candidate-s7comm-unauthenticated-plc-control
+protocol: s7comm
+disclosure_status: public
+destructive: false
+confidence: high
+severity: >-
+  High (protocol-level unauthenticated operating-mode control; no per-vendor CVE -- classic S7comm
+  has no native command-source authentication). A remote CPU stop denies control of a running
+  process. Severity is the exposure's, not a verdict on any single observed packet.
+description: >
+  The classic S7comm PLC Stop (function 0x29) and PI-Service program-control (function 0x28) jobs
+  change a controller's operating mode without application-layer authentication; a remote Stop halts
+  a running CPU. Detection-only: no active probe exists or is planned, since either request acts on a
+  live controller.
+detection_hints:
+  transport: tcp
+  app_protocol: s7comm
+  mitre_attack_id: T0858
+  analytic_story: "ICS Unauthorized Command Execution"
+  narrow:
+    description: >-
+      An S7comm PLC Stop job (ROSCTR 0x01, function 0x29) -- a remote CPU halt. Anchored on TPKT +
+      COTP DT + the S7 header (0x32 0x01), function 0x29 at the parameter start.
+    patterns:
+      - context: request
+        regex: '\x03\x00[\x00-\xff]{2}\x02\xf0\x80\x32\x01[\x00-\xff]{8}\x29'
+  broad:
+    description: >-
+      An S7comm operating-mode control job: PI-Service (function 0x28, program-control services) or
+      PLC Stop (function 0x29). The unauthenticated mode-control exposure class.
+    patterns:
+      - context: request
+        regex: '\x03\x00[\x00-\xff]{2}\x02\xf0\x80\x32\x01[\x00-\xff]{8}[\x28\x29]'
+references:
+  - "Wireshark S7comm dissector (epan/dissectors/packet-s7comm.c, param_functionnames: 0x28 PI-Service, 0x29 PLC Stop)"
+  - "RFC 1006 (ISO Transport over TCP) + ISO 8073 Class 0 (TPKT/COTP framing)"
+  - "MITRE ATT&CK for ICS T0858 - Change Operating Mode"

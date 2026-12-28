@@ -4,7 +4,9 @@
 # cryptographic key-discovery vulnerability. Uses the standard (not reverse-engineered)
 # EtherNet/IP List Identity service.
 #
-# detection_hints: DELIBERATELY OMITTED (2026-08-22, detection-gen rollout pass) — this check's
+# detection_hints: present below as a STRUCTURED omission marker (status: intentionally_omitted),
+# added 2026-12-08 so detection-gen's coverage gate reads this as a decision, not an unfilled gap.
+# Rationale (unchanged from the 2026-08-22 detection-gen rollout pass): this check's
 # only wire activity is core/fingerprint.py:probe_enip_identity's request, a fixed 24-byte
 # EtherNet/IP List Identity request (command 0x0063, zero-length body, hex
 # 630000000000000000000000000000000000000000000000) — the exact same standard ODVA discovery
@@ -27,6 +29,15 @@ severity: "10.0 CRITICAL (score only — see CISA ICSA-21-056-03 for full CVSS v
 destructive: false
 disclosure_status: public
 confidence: low
+detection_hints:
+  status: intentionally_omitted
+  reason: >-
+    The only wire activity is the standard 24-byte EtherNet/IP List Identity request (command
+    0x0063), byte-identical to the discovery packet every ODVA tool sends, so no narrow or broad
+    byte signature can tell it apart from routine EtherNet/IP asset discovery. The real signal is
+    in the application-layer response (does the reported product name match Rockwell's affected
+    family) — an asset-inventory / log-correlation problem, not a network byte pattern. See the
+    header comment and 01-METHODOLOGY-AND-CHECKLISTS.md's "omit and say why" escape hatch.
 fingerprint_precondition:
   protocol_probe: enip_identity
 references:

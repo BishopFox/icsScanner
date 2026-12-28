@@ -1,0 +1,48 @@
+name: update-feeds
+
+# Optional maintainer-side refresh of the bundled correlation data. Runs scripts/update_feeds.py for
+# the feeds that write to the tracked core/data/ directory (CISA KEV + FIRST EPSS, and the ODVA/CIP
+# vendor ids), then opens a pull request if anything changed. The CSAF index and the MITRE ATT&CK
+# STIX bundle are left out on purpose: they write to the internal, untracked lab-notes/ tree, so a
+# maintainer refreshes those locally with `python3 scripts/update_feeds.py`.
+#
+# It never runs on push. It only runs on its weekly schedule or a manual dispatch, and it opens a PR
+# rather than committing to a branch directly, so a human reviews the data diff before it lands.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"   # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Refresh the core/data feeds
+        run: python3 scripts/update_feeds.py --only kev-epss,odva
+      - name: Open a pull request if the data changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- core/data; then
+            echo "No feed changes; nothing to do."
+            exit 0
+          fi
+          branch="auto/update-feeds-$(date -u +%Y%m%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add core/data
+          git commit -m "chore(data): weekly KEV/EPSS/ODVA feed refresh"
+          git push -u origin "$branch"
+          gh pr create --fill \
+            --title "Weekly feed refresh (KEV/EPSS/ODVA)" \
+            --body "Automated refresh from scripts/update_feeds.py. Review the data diff before merging."

@@ -54,6 +54,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's HTTP POST to /pandar.cgi?action=get&object=login carrying the JSON body {\"key\":\"admin\",\"value\":\"MTIzNDU2\"} — MTIzNDU2 is base64('123456'), the Hesai documented default web password. The distinctive signal is the pandar.cgi login path plus the base64 default-password value."
+    match: all
     patterns:
       - context: request
         regex: "POST /pandar\\.cgi\\?action=get&object=login"

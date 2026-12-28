@@ -87,6 +87,12 @@ def _parse_csaf_version(category: Optional[str], name: Optional[str]) -> dict:
         return {}
     text = str(name).strip()
     if category == "product_version":
+        low = text.lower()
+        # A PURL `vers:` range or an open "all"/"*" is not a single exact version. Decoding a full
+        # `vers:` range is deferred; an all/open value is version-agnostic ({}), not a bogus exact
+        # like {'exact': 'vers:all/*'} that would gate every version as affected.
+        if low.startswith("vers:") or low in ("all", "*", "n/a", "-"):
+            return {}
         return {"exact": text}
     parts = re.split(r"\s+to\s+|\s+-\s+", text)
     if len(parts) == 2:

@@ -26,7 +26,7 @@ safety-critical distinction — choose by what the target environment permits.
 
 | Mode | Transmits? | Use when | Commands |
 |---|---|---|---|
-| **Passive** | No — RX-only, zero packets (`discover sniff`) | Live OT where active probing is disallowed (safety, fragile legacy devices, change control) | `discover sniff` (SPAN/TAP/pcap/Zeek-logs); `discover passive` (ARP-listen + Sparkplug) |
+| **Passive** | No — RX-only, zero packets (`discover sniff`) | Live OT where active probing is disallowed (safety, fragile legacy devices, change control) | `discover sniff` (SPAN/TAP/pcap/Zeek-logs); `discover passive` (ARP + RaSTA + Sparkplug-B listen) |
 | **Active scan** | Yes — probes, and opt-in logins | Assets you own or are explicitly authorized to test | `scan` (default CLI / policy / web UI); `discover active` (ARP sweep to find hosts) |
 | **Malcolm interop** | Read-only API calls to *your own* Malcolm | You already run a Malcolm / Hedgehog passive stack | `discover malcolm` (read + correlate; `--push`); `discover sniff --push-malcolm` |
 
@@ -34,7 +34,9 @@ safety-critical distinction — choose by what the target environment permits.
   or an existing Zeek/ICSNPP sensor's logs, dissects ICS identity frames into an asset inventory,
   correlates CVEs, and (with `--detections`) matches the check corpus' signatures against the traffic.
   The capture socket is receive-only and never transmits. `discover sniff --emit-targets targets.yaml`
-  hands the passive inventory to the active scanner as a pre-hinted inventory (still zero transmit).
+  hands the passive inventory to the active scanner as a pre-hinted inventory (still zero transmit). The
+  discover subcommands write their inventory report with `--html`, `--csv`, `--json`, `--sarif` (SARIF
+  2.1.0), and `--svg` (a device map, not an inferred topology).
   **Caveat on `discover passive`:** its ARP side is listen-only, but its Sparkplug path opens a read-only
   MQTT *subscribe* — that transmits a SUBSCRIBE to the broker, so it is **not** literally zero-packet like
   `discover sniff`. Don't point it at a live OT broker assuming zero transmit.
@@ -175,7 +177,8 @@ Run `python3 icsscanner.py --help` for the authoritative list. Summary:
 | `--yes` / `-y` | Skip the interactive destructive-run confirmation. |
 | `--report-html` | Write a self-contained HTML report alongside the JSONL log. |
 | `--report-csv` | Write a CSV report (one row per finding) alongside the JSONL log. |
-| `--include-evidence` | Include raw evidence bytes (hex) in generated HTML/CSV reports. No effect without `--report-html`/`--report-csv`. Excluded by default. |
+| `--report-sarif` | Write a SARIF 2.1.0 report (one result per finding, one rule per check) alongside the JSONL log, for SIEM / code-scanning ingestion. |
+| `--include-evidence` | Include raw evidence bytes (hex) in generated HTML/CSV/SARIF reports. No effect without a `--report-*` flag. Excluded by default. |
 
 Threading/concurrency: targets run concurrently (a thread pool capped at
 `--max-concurrent-targets`, default 4); each target's own check queue still runs sequentially and
@@ -184,11 +187,17 @@ stays rate-limited.
 Results: a timestamped `icsscanner-<UTC-timestamp>.jsonl` in `--output` (one JSON record per
 check result, plus `run_start`/`run_end`/`aliveness_failure`/`credential_error` diagnostic
 sentinel records — see "What's logged" below) plus a printed text summary (counts by
-status/protocol, and a confirmed-findings triage table if anything fired). `--report-html`/
-`--report-csv` add a self-contained HTML report and/or a CSV (one row per confirmed/
-fingerprint-only finding) next to the JSONL — both include a severity-band rollup (parsed from
-each check's own `severity:` field, banded per the public CVSS score table — never re-scored,
-see `02-DISCLOSURE-PLAYBOOK.md`) and clickable CVE links.
+status/protocol, and a confirmed-findings triage table if anything fired). `--report-html`,
+`--report-csv`, and `--report-sarif` add a self-contained HTML report, a CSV (one row per confirmed/
+fingerprint-only finding), and/or a SARIF 2.1.0 file next to the JSONL — all include a severity-band
+rollup (parsed from each check's own `severity:` field, banded per the public CVSS score table — never
+re-scored, see `02-DISCLOSURE-PLAYBOOK.md`) and clickable CVE links.
+
+Each correlated finding also carries its ATT&CK-for-ICS technique id, and findings are ordered by CISA
+KEV and FIRST EPSS with an OT-context exposure tiebreak (a confirmed finding on a reachable service
+ranks above a fingerprint-only one; exposure never overrides KEV/EPSS/CVSS). Pointing
+`ICSSCANNER_STIX_BUNDLE` at a local STIX 2.1 bundle adds public advisory and campaign context to any
+CVE present in it — offline and file-based, default-off, no network connection and no inventory egress.
 
 ### What's logged per run
 
@@ -296,6 +305,54 @@ write. `read_identities()` pulls NetBox-enriched `device.manufacturer` / `device
 `NETBOX_ENRICHMENT` is enabled, and falls back to protocol-presence otherwise. This is the
 connected-environment option; the on-disk `discover sniff --zeek-logs` ingest stays the default where
 there is no live Malcolm to reach.
+
+## Baselining and anomaly detection
+
+`discover sniff` can compare a run against a saved baseline at the inventory level and at the flow
+level. Both comparisons are zero-transmit and deterministic: a plain difference against what was
+recorded before, with no learned statistical model.
+
+The inventory baseline (`--save-baseline FILE` / `--baseline FILE`) snapshots the asset inventory and,
+on a later run, flags what changed: a new device, a MAC that moved to a known IP (possible ARP spoofing
+or a device swap), a known asset speaking a protocol it had not spoken before, a new segment.
+
+The communication baseline (`--learn-comm-baseline FILE` / `--comm-baseline FILE`) works at the flow
+level, which the inventory baseline does not see. Learn mode records, per asset, the peers that
+contacted it, the service ports, the hours of day it was active, and a packet-rate band. Monitor mode
+loads that baseline and flags deviations from it: a new talker to a known asset, a new service port,
+activity in an hour the asset was never active in, and a packet-rate spike past the learned band. When
+the native matcher is armed in the same run (`--detections`), the baseline also records which control
+commands each asset received (writes, mode changes, program or firmware downloads, restarts), so monitor
+mode can flag a control command an asset never received in the reference window.
+
+```bash
+# Learn from a quiet, representative reference capture (or a live SPAN window).
+python3 icsscanner.py discover sniff --pcap reference.pcap --learn-comm-baseline plant.json
+
+# Later, flag deviations in a monitor capture against that baseline.
+python3 icsscanner.py discover sniff --pcap monitor.pcap --comm-baseline plant.json
+
+# Add --detections on both runs for the command-level signal (never-seen control commands).
+python3 icsscanner.py discover sniff --pcap reference.pcap --detections --learn-comm-baseline plant.json
+python3 icsscanner.py discover sniff --pcap monitor.pcap  --detections --comm-baseline plant.json
+```
+
+Deviations print in the "Observed activity" section next to the native detections and are written to
+the JSONL log. Treat them as anomaly indicators rather than confirmed compromise: a new talker can be a
+laptop an engineer plugged in, a rate spike can be a scheduled firmware pull. Correlate before acting.
+
+Learn on a stable segment whose host set has settled. A baseline learned from one capture and evaluated
+against a different segment reports nearly every flow as new, which is noise, so re-baseline after a
+planned change instead of carrying an old profile forward. Only assets already in the baseline are
+evaluated; a brand-new asset is the inventory baseline's responsibility and is reported there, not
+duplicated here.
+
+A flow-level deviation (new talker, new service, off-hours, rate spike) carries no ATT&CK-for-ICS id,
+because it is an indicator and not a named adversary technique. The command-level signal does carry one:
+it is the ATT&CK id of the detection check that decoded the command, read from the match rather than
+guessed. That signal needs `--detections` on both the learn run and the monitor run. A baseline learned
+without it records no commands, so a later monitor run that does have detection reports no false
+never-seen-command flags against it.
 
 ## Known limitations (real gaps, not hidden)
 

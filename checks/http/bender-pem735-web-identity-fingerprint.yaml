@@ -1,0 +1,72 @@
+# Bender PEM735 power-quality-meter web-interface identity fingerprint. Unauthenticated, read-only
+# (single GET of the SPA shell), FINGERPRINT_ONLY. Firmware-confirmed 2026-12-26 by unblob-extracting
+# the official image PEM735-Firmware_v1-01-03.zip (a VxWorks PMC-670 platform). The GoAhead web server
+# (app/PMC-670_goahead.vxe) serves an AngularJS single-page app from app/web.zip:
+#   app/web.zip -> index.html:
+#       <title>Bender PEM735 Webinterface</title> ... <link href="pem735WebApp.css"> ...
+#       <script src="pem735WebApp.js">
+#   app/goAheadRoute.txt: `route uri=/ extensions=jst handler=jst` and a bare `route uri=/` with NO
+#   auth=form on the active / route (login runs through the app's POST /action/login), so an
+#   unauthenticated GET / returns the SPA shell with the Bender PEM735 title.
+# The title and the pem735WebApp.js asset are both device- and vendor-specific; the generic title alone
+# is not, so the fingerprint requires BOTH together.
+#
+# SAFE BY CONSTRUCTION: fetches ONLY GET / (the static public SPA shell). It issues none of the meter's
+# POST action handlers (/action/login, /goform, config/waveform endpoints). Identity only: it reports
+# that the device IS a Bender PEM735, not that any configuration gap is live. No cve_id.
+#
+# RELATED (not here): the same device also speaks IEC 61850 MMS on TCP 102 (app/PMC670.icd: IED
+# name="PEM735" manufacturer="CET" type="PMC"); the project's existing iec61850_mms_identity probe
+# (core/fingerprint.py) covers that transport generically, self-reporting the device's own MMS
+# Identify-Response vendor/model. Bender is already in core/data/oui.tsv (E0:AE:B2). See
+# lab-notes/bender-firmware-sweep-2026-12-26.md.
+check_id: http-bender-pem735-web-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Bender GmbH & Co. KG"
+  product: "PEM735 power quality meter (PMC-670 platform, GoAhead web UI)"
+params:
+  path: "/"
+  body_regex: '(?=.*<title>Bender PEM735 Webinterface</title>)(?=.*pem735WebApp\.js)'
+  success_status: 200
+  https: false
+  default_port: 80
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response from a Bender PEM735 web interface: the SPA shell carries BOTH the 'Bender PEM735 Webinterface' title AND a reference to pem735WebApp.js. The title alone is specific already; the pem735WebApp.js asset is the corroborating device-specific element, so both are required together."
+    match: all
+    patterns:
+      - context: response
+        regex: '<title>Bender PEM735 Webinterface</title>'
+      - context: response
+        regex: 'pem735WebApp\.js'
+  broad:
+    description: "Any HTTP response referencing the PEM735 web-app bundle or carrying the Bender PEM735 title -- Bender PEM735 device-identification class."
+    match: any
+    patterns:
+      - context: response
+        regex: 'pem735WebApp\.js'
+      - context: response
+        regex: '<title>Bender PEM735 Webinterface</title>'
+references:
+  - "Firmware-confirmed 2026-12-26: Bender official image PEM735-Firmware_v1-01-03.zip (VxWorks PMC-670), unblob-extracted -- app/web.zip/index.html serves <title>Bender PEM735 Webinterface</title> plus <script src=pem735WebApp.js>; app/goAheadRoute.txt serves the shell at / via the jst handler with no auth=form on the active / route. See lab-notes/bender-firmware-sweep-2026-12-26.md."
+  - "Bender OUI E0:AE:B2 in core/data/oui.tsv; IEC 61850 MMS identity on TCP 102 covered by core/fingerprint.py probe_iec61850_mms_identity."
+description: >
+  Unauthenticated identity fingerprint for Bender PEM735 power-quality meters (VxWorks PMC-670 platform)
+  running the GoAhead web UI. A single read-only GET / returns the AngularJS single-page-app shell,
+  whose title is 'Bender PEM735 Webinterface' and which loads the device-specific pem735WebApp.js
+  bundle; matching both identifies the device as a Bender PEM735 (FINGERPRINT_ONLY) for inventory.
+  Benign: the shell is served read-only and without credentials (the active / route has no form auth;
+  login runs through the app's POST /action/login), and this check touches none of the meter's POST
+  action handlers. No cve_id: device identity is not a vulnerability. HTTP/80 primary; the GoAhead
+  config also carries an http->https redirect sample, so some deployments serve the same UI on 443.

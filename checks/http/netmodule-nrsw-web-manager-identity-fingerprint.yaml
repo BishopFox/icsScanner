@@ -1,0 +1,64 @@
+# NetModule Router Software (NRSW) "Web Manager" identity fingerprint. Unauthenticated, read-only
+# (single GET of the login page's own stylesheet), FINGERPRINT_ONLY. Firmware-confirmed 2026-12-23 by
+# unblob-extracting the official image NG800_Software_Release_5.0.0.105.img (web docroot
+# /home/www-data). The NRSW web UI's login stylesheet is served pre-auth at /admin/css/styles.css and
+# references the NetModule logo:
+#   /home/www-data/admin/css/styles.css:  background-image: url(/admin/css/netmodule.png);
+# (the netmodule.png logo asset is present alongside it). The device root /index.html is a generic
+# "Web Manager" stub that links to admin/index.php, which 302-redirects to the login at
+# /admin/status.php over HTTPS; the login's stylesheet is necessarily served without auth so the
+# login page can render, which is why this check keys on it rather than on the generic root title.
+#
+# SAFE BY CONSTRUCTION: fetches ONLY GET /admin/css/styles.css (a static stylesheet). It submits no
+# login, reads no configuration, and touches none of the admin/*.php actions. Identity only: it
+# reports that the device IS a NetModule NRSW router, not that any configuration or credential gap is
+# live. No cve_id.
+check_id: http-netmodule-nrsw-web-manager-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "NetModule"
+  product: "NetModule Router Software (NRSW) Web Manager (NG800 / NB3800 / NB1600 router family)"
+params:
+  path: "/admin/css/styles.css"
+  body_regex: 'url\(/admin/css/netmodule\.png\)'
+  success_status: 200
+  https: true
+  default_port: 443
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: https
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response identifying NetModule NRSW: the login stylesheet references the NetModule logo at /admin/css/netmodule.png, or the device-root stub links to admin/index.php under the 'Web Manager' label. Both are firmware-confirmed verbatim in the NG800 NRSW image."
+    match: any
+    patterns:
+      - context: response
+        regex: 'url\(/admin/css/netmodule\.png\)'
+      - context: response
+        regex: '<a href="admin/index\.php">Web Manager</a>'
+  broad:
+    description: "Any HTTP response referencing the NetModule logo asset -- NetModule NRSW device-identification class."
+    match: any
+    patterns:
+      - context: response
+        regex: '/admin/css/netmodule\.png'
+      - context: response
+        regex: 'netmodule\.png'
+references:
+  - "Firmware-confirmed 2026-12-23: NetModule official image NG800_Software_Release_5.0.0.105.img, unblob-extracted -- /home/www-data/admin/css/styles.css serves 'background-image: url(/admin/css/netmodule.png)' (netmodule.png present); /home/www-data/index.html is a 'Web Manager' stub linking to admin/index.php, which redirects to the HTTPS login at /admin/status.php."
+  - "Separate NetModule product research record (different device): checks/candidates/netmodule-ap3400-fleet-shared-tls-key.yaml"
+description: >
+  Unauthenticated identity fingerprint for NetModule routers running NetModule Router Software (NRSW)
+  Web Manager (NG800, NB3800, NB1600 and compatible). A single read-only GET /admin/css/styles.css
+  returns the login page's stylesheet, which references the NetModule logo at /admin/css/netmodule.png;
+  matching identifies the device as a NetModule NRSW router (FINGERPRINT_ONLY) for inventory. Benign:
+  only a static stylesheet is fetched (served without auth so the login page can render), and no
+  login or admin action is issued. No cve_id: device identity is not a vulnerability. HTTPS/443 (the
+  NRSW login redirects HTTP to HTTPS).

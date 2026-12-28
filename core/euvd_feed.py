@@ -64,6 +64,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from core.check import CheckMetadata, Confidence, DisclosureStatus
+from core.field_scope import is_field_device
 from core.registry import metadata_to_yaml_dict
 
 import yaml
@@ -135,6 +136,7 @@ def _parse_euvd_version(pv) -> dict:
         return {}
     spec: dict = {}
     bare = None
+    seen_op = False
     for clause in re.split(r"[,;/]", str(pv)):
         for m in _EUVD_VER_RE.finditer(clause):
             op, ver = m.group(1), m.group(2)
@@ -142,11 +144,17 @@ def _parse_euvd_version(pv) -> dict:
                 continue
             if op == "<":
                 spec["fixed"] = ver
+                seen_op = True
             elif op == "<=":
                 spec["max"] = ver
+                seen_op = True
             elif op in (">=", ">"):
                 spec["min"] = ver
-            elif bare is None:
+                seen_op = True
+            elif bare is None and not seen_op:
+                # A bare number AFTER an operator is a build/update suffix, not a separate bound —
+                # e.g. the '7' in '<V226.0 Update 7', the '230207' in '<4.40_230207'. Taking it as a
+                # {min} would fabricate a lower bound the advisory never stated. Ignore it.
                 bare = ver
     if bare:
         if "fixed" in spec or "max" in spec:
@@ -189,11 +197,16 @@ def _references(item: dict, euvd_id: str) -> Optional[list]:
     return urls or None
 
 
-def parse_euvd_items(items: list[dict], apply_noise_filter: bool = True) -> list[CheckMetadata]:
+def parse_euvd_items(
+    items: list[dict], apply_noise_filter: bool = True, apply_field_filter: bool = True
+) -> list[CheckMetadata]:
     """Parse a raw EUVD API `items` list into candidate CheckMetadata stubs. apply_noise_filter=False
     disables the assigner-based filter entirely (includes every item with a real CVE alias,
     regardless of who assigned it) — the widening lever, same shape as the CWE-allowlist levers
-    in the other two feed modules, for whenever "as much coverage as possible" is wanted instead."""
+    in the other two feed modules, for whenever "as much coverage as possible" is wanted instead.
+    apply_field_filter=False disables the shared field-device scope filter (core/field_scope.py),
+    which otherwise drops PC/engineering/design/management/mobile/simulation SOFTWARE products so the
+    candidate queue stays field-device-focused — see that module for the rationale and evidence."""
     candidates = []
     for item in items:
         euvd_id = item.get("id")
@@ -206,6 +219,8 @@ def parse_euvd_items(items: list[dict], apply_noise_filter: bool = True) -> list
         vendor, product, version_spec = _resolve_vendor_product(item)
         if apply_noise_filter and not _passes_noise_filter(item, vendor):
             continue
+        if apply_field_filter and not is_field_device(product):
+            continue  # client-software product — left as an index record, not a candidate
 
         description = f"EUVD candidate — {euvd_id} {cve} ({vendor} {product}). {(item.get('description') or '').strip()}".strip()
 
@@ -279,6 +294,7 @@ def ingest(
     size: int = 50,
     from_date: Optional[str] = None,
     apply_noise_filter: bool = True,
+    apply_field_filter: bool = True,
     force: bool = False,
     state_path: Union[str, Path] = "lab-notes/euvd-sync-state.json",
     out_dir: Union[str, Path] = "checks/candidates",
@@ -300,8 +316,14 @@ def ingest(
 
     all_candidates = []
     for vendor in vendor_names:
-        items = fetch_vendor_items(vendor, size=size, from_date=from_date)
-        candidates = parse_euvd_items(items, apply_noise_filter=apply_noise_filter)
+        try:
+            items = fetch_vendor_items(vendor, size=size, from_date=from_date)
+        except OSError as e:
+            # A transient per-vendor fetch failure must not abort the whole refresh. Skip + continue.
+            print(f"euvd_feed: skipping {vendor} — fetch failed: {e}")
+            continue
+        candidates = parse_euvd_items(
+            items, apply_noise_filter=apply_noise_filter, apply_field_filter=apply_field_filter)
         for meta in candidates:
             euvd_id = meta.references[-1].rsplit("/", 1)[-1] if meta.references else meta.check_id
             # references[-1] is always the constructed EUVD detail-page URL we appended in

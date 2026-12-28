@@ -30,6 +30,13 @@ params:
     - ["", ""]
   default_port: 23
 detection_hints:
+  status: not_wire_detectable
+  reason: >-
+    The credential is a blank username and blank password, the most general form a Telnet login can
+    take, so there is no device-specific or credential-specific byte sequence to signature. The
+    generic "any-line" pattern was removed 2026-11-11 after real-traffic validation produced false
+    positives (see lab-notes/zeek-detection-validation-pnnl-2026-11.md). Nothing beyond this
+    scanner's own probe is wire-detectable.
   transport: tcp
   app_protocol: telnet
   mitre_attack_id: T0812

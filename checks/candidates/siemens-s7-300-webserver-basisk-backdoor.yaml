@@ -31,6 +31,26 @@ confidence: low
 fingerprint_precondition:
   vendor: "Siemens"
   product: "SIMATIC S7-300 CPU integrated web server (legacy/EOL)"
+# detection_hints added 2026-12-23: detection-only. The candidate stays unarmed (the login SUCCESS
+# signal is unconfirmable, so an active check can't fail-closed) -- but the login REQUEST is
+# confirmed verbatim from the public Metasploit module, and detection doesn't need the response.
+# The basisk/basisk literal is a hardcoded backdoor credential: a request carrying it is never
+# benign, so the narrow pattern is definitive.
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0812  # Default Credentials (hardcoded backdoor account)
+  analytic_story: "ICS Default Credentials"
+  narrow:
+    description: "A login carrying the S7-300 web server's hardcoded backdoor credential: GET /login?User=basisk&Password=basisk on TCP 8080 (confirmed from the public simatic_s7_300_memory_view Metasploit module)"
+    patterns:
+      - context: request
+        regex: "GET /login\\?User=basisk&Password=basisk"
+  broad:
+    description: "Any GET /login?User=...&Password=... to an S7-300 integrated web server on TCP 8080 -- the vulnerability class (credential guessing against the legacy web login), not the specific backdoor value"
+    patterns:
+      - context: request
+        regex: "GET /login\\?User=[^&]*&Password="
 references:
   - "github.com/moki-ics/s7-metasploit-modules simatic_s7_300_memory_view.rb: GET /login?User=basisk&Password=basisk on RPORT 8080; USER/PASS both default 'basisk'; module does NOT verify login success (checks only a later /tools/MemoryDump 200)."
   - "Public prior art: S7-300 'basisk' hidden webserver account, reported ~2015 (SCADAStrangeLove / Positive Technologies)."

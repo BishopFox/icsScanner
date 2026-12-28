@@ -28,6 +28,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's own FTP USER/PASS attempts using the documented factory credentials (user1:pass1, user2:pass2)"
+    match: any
     patterns:
       - context: request
         bytes: "USER user1\\r\\nPASS pass1\\r\\n"

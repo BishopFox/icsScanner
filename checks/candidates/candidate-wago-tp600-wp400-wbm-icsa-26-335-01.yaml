@@ -1,0 +1,49 @@
+# Candidate stub — ICSA build-queue sweep 2026-12-23 (scripts/csaf_coverage_gap.py). NOT executable
+# (no `kind`). WAGO OS Linux on TP600 / WP400 touch panels, CISA ICSA-26-335-01 (released 2026-12-01),
+# reported by Ievgen Bondarenko, coordinated by CERT@VDE with WAGO.
+#
+# WHY A CANDIDATE, NOT ARMED: both flaws are POST-AUTHENTICATION (PR:L — a low-privileged WBM account
+# is required) and the advisory gives no default credential and no TP600/WP400-specific served marker.
+# The project already fingerprints the WAGO WBM landing page (checks/http/wago-pfc-wbm-web-identity-
+# fingerprint), but that marker is generic to WBM, not specific to a TP600/WP400 on wago_os_linux
+# <4.10.0 (FW32); no TP600 firmware is in the local ingest to confirm a product/version-precise marker.
+# The exploit itself is authenticated OS-command injection, a state-changing action -> standalone, not
+# auto-armed.
+#
+# THE FINDING (both <4.10.0 (FW32); fixed 4.10.0):
+#   CVE-2026-80466  CWE-78 OS command injection in the WBM routing config: a low-priv remote attacker
+#                   injects shell commands into routing params, stored to a config file and later run
+#                   by a privileged root helper. CVSS3.1 8.8, AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H.
+#   CVE-2026-88850  CWE-862 missing authorization for PROFIBUS config: a low-priv remote attacker
+#                   changes root-owned PROFIBUS params (addressing, SSA). CVSS3.1 8.1,
+#                   AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:H/A:H.
+# Affected hardware: TP600 (0762-420x/430x/520x/530x/620x/630x-8000-000x) and WP400 (0762-340x).
+# TO RE-ARM (identity only): confirm a WBM served marker that distinguishes a TP600/WP400 on
+# wago_os_linux <4.10.0 from a patched one (firmware or a lab unit). The post-auth command-injection
+# PoC stays a standalone script.
+
+check_id: candidate-wago-tp600-wp400-wbm-icsa-26-335-01
+protocol: https
+cve_id: CVE-2026-80466
+severity: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H (8.8 HIGH) — CVE-2026-80466 per CISA ICSA-26-335-01; CVE-2026-88850 is 8.1. Scores copied from the advisory, never re-scored."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "WAGO"
+  product: "TP600 / WP400 touch panel (wago_os_linux, Web-Based Management)"
+  version:
+    fixed: "4.10.0"   # wago_os_linux < 4.10.0 (FW32) affected (ICSA-26-335-01).
+description: >
+  WAGO TP600/WP400 touch panels on wago_os_linux < 4.10.0 (FW32), CISA ICSA-26-335-01: authenticated
+  (PR:L) OS command injection in the WBM routing configuration (CVE-2026-80466) and missing
+  authorization for PROFIBUS configuration (CVE-2026-88850). CERT@VDE-coordinated. Candidate only:
+  both are post-auth, no default credential or TP600/WP400-specific served marker is confirmed, and no
+  firmware is in the ingest. The existing WAGO WBM identity fingerprint is generic to WBM, not this
+  product/version. Re-arm an identity check only on a confirmed product/version marker.
+advisory_url: "https://www.cisa.gov/news-events/ics-advisories/icsa-26-335-01"
+references:
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-335-01"
+- "https://cert.vde.com/"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-80466"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-88850"

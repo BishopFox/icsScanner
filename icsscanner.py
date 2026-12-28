@@ -31,6 +31,7 @@ import yaml
 from core.check import Check
 from core.logger import ScanLogger
 from core.registry import CheckRegistry
+from core.content import resolve_checks_dir
 from core.reporter import ScanReporter
 from core.scan_engine import ScanEngine, ScanEngineConfig, TwoTierRateLimiter
 from core.scan_policy import ScanPolicy, load_scan_policy
@@ -41,7 +42,7 @@ from core.target import (
     load_target_inventory,
 )
 
-VERSION = "0.3.0"
+VERSION = "0.5.0"
 
 WARNING_BANNER = """
 ╔══════════════════════════════════════════════════════════════════════╗
@@ -146,6 +147,23 @@ examples:
              "directory. Overrides the policy's report_csv: if passed.",
     )
     parser.add_argument(
+        "--report-sarif", action="store_true", default=False,
+        help="Write a SARIF 2.1.0 report (one result per finding) alongside the JSONL log, for "
+             "SIEM / code-scanning ingestion. Overrides the policy's report_sarif: if passed.",
+    )
+    parser.add_argument(
+        "--report-ocsf", action="store_true", default=False,
+        help="Write an OCSF 1.3.0 Findings report (JSON array) alongside the JSONL log, for "
+             "SIEM / security-data-lake ingestion (AWS Security Lake, Splunk). Overrides the "
+             "policy's report_ocsf: if passed.",
+    )
+    parser.add_argument(
+        "--report-pdf", action="store_true", default=False,
+        help="Write a PDF of the findings report alongside the JSONL log (needs WeasyPrint, a "
+             "Chromium/Chrome browser, or wkhtmltopdf installed). Overrides the policy's "
+             "report_pdf: if passed.",
+    )
+    parser.add_argument(
         "--include-evidence", action="store_true", default=False,
         help="Include raw evidence bytes (hex) in generated HTML/CSV reports. No effect "
              "without --report-html/--report-csv. Excluded by default — reports are shared "
@@ -170,15 +188,27 @@ examples:
     )
     active_parser.add_argument("--cidr", required=True, metavar="CIDR", help="e.g. 192.168.1.0/24")
     active_parser.add_argument(
-        "--method", default="arp", choices=["arp", "micom_courier", "factorytalk_rna", "enip", "knx"], metavar="METHOD",
+        "--method", default="arp",
+        choices=["arp", "micom_courier", "factorytalk_rna", "enip", "bacnet", "moxa", "knx", "wsdiscovery", "ssdp"],
+        metavar="METHOD",
         help="'arp' (default): broadcast ARP sweep. 'micom_courier': ONC-RPC portmapper query "
              "for MiCOM Courier-over-Ethernet/IEC 103 devices (core/discovery.py:micom_courier_scan). "
              "'factorytalk_rna': benign OpenNamespace handshake per host for FactoryTalk Linx RNA "
              "servers on TCP 4241 (core/discovery.py:factorytalk_rna_scan). 'enip': one UDP/44818 "
              "EtherNet/IP List Identity broadcast -> every CIP device on the segment replies with "
-             "vendor/model/firmware/serial (core/discovery.py:enip_list_identity_scan). 'knx': one "
+             "vendor/model/firmware/serial (core/discovery.py:enip_list_identity_scan). 'bacnet': one "
+             "UDP/47808 BACnet Who-Is broadcast -> every BACnet/IP device on the segment replies with "
+             "an I-Am (device instance + vendor) (core/discovery.py:bacnet_whois_scan). 'moxa': one "
+             "UDP/4800 Moxa device-search broadcast -> every Moxa NPort/MGate/switch on the segment "
+             "replies and is identified by its OUI + MAC (core/discovery.py:moxa_discover_scan). 'knx': one "
              "KNXnet/IP SEARCH_REQUEST to the KNX multicast group 224.0.23.12:3671 -> every KNX/IP "
-             "gateway replies with its device info (core/discovery.py:knxnet_search_scan; --cidr ignored).",
+             "gateway replies with its device info (core/discovery.py:knxnet_search_scan; --cidr ignored). "
+             "'wsdiscovery': two match-all WS-Discovery Probes (OASIS 2009 + Microsoft 2005/04) to "
+             "239.255.255.250:3702 -> ONVIF cameras / Windows hosts / printers reply with a ProbeMatch "
+             "(service URL, endpoint uuid, ONVIF model scopes) (core/discovery.py:wsdiscovery_probe_scan; "
+             "--cidr ignored). 'ssdp': one UPnP M-SEARCH to 239.255.255.250:1900 -> every SSDP device on "
+             "the segment replies with its type/USN/LOCATION/SERVER (core/discovery.py:ssdp_msearch_scan; "
+             "--cidr ignored).",
     )
     active_parser.add_argument("--iface", default=None, metavar="IFACE", help="Default: auto-detect (arp method only)")
     active_parser.add_argument("--timeout", type=float, default=2.0, metavar="SECONDS", help="Reply collection window")
@@ -188,18 +218,26 @@ examples:
     )
 
     passive_parser = discover_sub.add_parser(
-        "passive", help="Listen only — zero packets sent for ARP; a read-only MQTT subscribe for Sparkplug B.",
+        "passive", help="Listen only — zero packets sent for ARP, RaSTA and the Tier 1 L2 listeners "
+                        "(LLDP, CDP, PROFINET-DCP, GOOSE, SV, PTP); one IGMP join then receive for the "
+                        "multicast listeners (opcua_pubsub, mdns); a read-only MQTT subscribe for Sparkplug B.",
     )
     passive_parser.add_argument("--listen", type=float, required=True, dest="duration", metavar="SECONDS")
     passive_parser.add_argument("--iface", default=None, metavar="IFACE", help="Default: auto-detect")
     passive_parser.add_argument(
         "--protocols", default=None, metavar="LIST",
-        help="Comma-separated (e.g. arp,sparkplug_b). Default: every registered listener.",
+        help="Comma-separated (e.g. arp,lldp,cdp). Default: every registered listener.",
     )
     passive_parser.add_argument(
         "--broker", default=None, metavar="HOST:PORT",
         help="Sparkplug B MQTT broker — required if 'sparkplug_b' is among --protocols. No "
              "auto-discovery exists for this; it must be supplied.",
+    )
+    passive_parser.add_argument(
+        "--pubsub-group", default=None, metavar="GROUP:PORT",
+        help="OPC UA PubSub multicast group:port — required if 'opcua_pubsub' is among --protocols. "
+             "PubSub has no spec-fixed group, so it must be supplied; the listener performs one IGMP "
+             "join and then only receives.",
     )
 
     sniff_parser = discover_sub.add_parser(
@@ -228,6 +266,15 @@ examples:
     sniff_parser.add_argument("--baseline", metavar="FILE", dest="baseline",
                               help="Compare this run against a saved baseline and flag deviations: new "
                                    "assets, MAC changes (possible ARP spoofing), new protocols, new segments.")
+    comm_grp = sniff_parser.add_mutually_exclusive_group()
+    comm_grp.add_argument("--learn-comm-baseline", metavar="FILE", dest="learn_comm_baseline",
+                          help="Learn a per-asset COMMUNICATION baseline from this capture (peers, "
+                               "service ports, active hours, packet-rate band) and write it to FILE. "
+                               "Flow-level, distinct from --save-baseline's inventory snapshot. Zero transmit.")
+    comm_grp.add_argument("--comm-baseline", metavar="FILE", dest="comm_baseline",
+                          help="Flag deviations from a saved communication baseline as Observed Activity: "
+                               "a new talker to a known asset, a new service port, off-hours activity, or a "
+                               "volumetric spike. Anomaly indicators, not confirmed compromise. Zero transmit.")
     sniff_parser.add_argument("--emit-targets", metavar="FILE", dest="emit_targets",
                               help="Write the discovered endpoints as a YAML target-inventory file "
                                    "(host/port + vendor/product/version hints) that `scan --targets` "
@@ -271,6 +318,59 @@ examples:
         p.add_argument("--csv", action="store_true", help="Write a discovery CSV (one row per device).")
         p.add_argument("--svg", action="store_true", help="Write a device-map SVG (not an inferred topology).")
         p.add_argument("--json", action="store_true", help="Write a machine-ingestible inventory JSON (SIEM/CMDB).")
+        p.add_argument("--sarif", action="store_true", help="Write a SARIF 2.1.0 findings report (SIEM / code-scanning).")
+
+    # `diff` — compare two saved runs (appeared / changed / cleared). Reads local JSONL only; it
+    # transmits nothing and runs no checks.
+    diff_parser = subparsers.add_parser(
+        "diff", help="Compare two saved runs and report what appeared, cleared or changed.")
+    diff_parser.add_argument("old", nargs="?",
+                             help="Older run JSONL. Default: the 2nd-newest matching run in --output.")
+    diff_parser.add_argument("new", nargs="?",
+                             help="Newer run JSONL. Default: the newest matching run in --output.")
+    diff_parser.add_argument("--discovery", action="store_true",
+                             help="Diff discovery/device runs instead of check-finding runs.")
+    diff_parser.add_argument("--output", default="./output", metavar="DIR",
+                             help="Directory to auto-select runs from when old/new are omitted.")
+    diff_parser.add_argument("--json", dest="diff_json", metavar="PATH",
+                             help="Also write the diff as JSON to this path.")
+
+    # `content` — manage the detection-content pack (build / status / install / update).
+    content_parser = subparsers.add_parser(
+        "content", help="Build, inspect, install or update the detection-content pack.")
+    content_sub = content_parser.add_subparsers(dest="content_cmd", required=True)
+    content_sub.add_parser("status", help="Show which checks content the tool would load.")
+    cb = content_sub.add_parser("build", help="Build a versioned content pack.")
+    cb.add_argument("--pack-version", help="Pack version (default: the tool version).")
+    cb.add_argument("--out", default="./dist/content", metavar="DIR")
+    cb.add_argument("--with-rules", action="store_true",
+                    help="Bundle the generated rule packs from detection-gen/output if present.")
+    ci = content_sub.add_parser("install", help="Install a content pack from a local tarball.")
+    ci.add_argument("path")
+    cu = content_sub.add_parser("update",
+                                help="Download + install the latest pack from GitHub Releases.")
+    cu.add_argument("--repo", help="owner/name of the releases repo (default: the public mirror).")
+    cu.add_argument("--from", dest="from_path",
+                    help="Install from this local path instead of the default release repo.")
+
+    # `schedule` — recurring passive/discovery runs (zero-transmit modes only). Options before the
+    # subcommand, e.g. `schedule --store s.json add ...`.
+    sched_parser = subparsers.add_parser(
+        "schedule", help="Manage recurring passive/discovery schedules (zero-transmit modes only).")
+    sched_parser.add_argument("--store", default="./output/schedules.json",
+                              help="Schedule store file (default ./output/schedules.json).")
+    sched_sub = sched_parser.add_subparsers(dest="schedule_cmd", required=True)
+    sa = sched_sub.add_parser("add", help="Add a schedule (use -- before discover args).")
+    sa.add_argument("--name", required=True)
+    sa.add_argument("--kind", required=True, choices=("passive", "sniff"))
+    sa.add_argument("--every", type=int, required=True, metavar="MINUTES")
+    sa.add_argument("args", nargs="*", help="Extra args passed to `discover <kind>` (after --).")
+    sched_sub.add_parser("list", help="List schedules.")
+    sr = sched_sub.add_parser("remove", help="Remove a schedule by id.")
+    sr.add_argument("id")
+    sched_sub.add_parser("run-due", help="Run every schedule that is due now.")
+    sc = sched_sub.add_parser("cron", help="Print a crontab / systemd snippet that drives run-due.")
+    sc.add_argument("--every-minutes", type=int, default=5)
 
     return parser
 
@@ -293,7 +393,8 @@ def run_discover(args: argparse.Namespace) -> int:
     discovery" filename prefix keeps these logs/reports from colliding in name with a scan
     run's), and writes whichever of --html/--csv/--svg was requested via core/reporter.py."""
     from core.discovery import (arp_scan, micom_courier_scan, factorytalk_rna_scan, enip_list_identity_scan,
-                                 knxnet_search_scan, passive_listen)
+                                 bacnet_whois_scan, moxa_discover_scan, knxnet_search_scan,
+                                 wsdiscovery_probe_scan, ssdp_msearch_scan, passive_listen)
     from core.logger import ScanLogger
 
     findings: list = []
@@ -307,14 +408,26 @@ def run_discover(args: argparse.Namespace) -> int:
         elif args.method == "enip":
             print(f"[discovery] Active EtherNet/IP List Identity broadcast sweep of {args.cidr} (UDP 44818)...")
             devices = enip_list_identity_scan(cidr=args.cidr, timeout=args.timeout, force=args.force)
+        elif args.method == "bacnet":
+            print(f"[discovery] Active BACnet Who-Is broadcast sweep of {args.cidr} (UDP 47808)...")
+            devices = bacnet_whois_scan(cidr=args.cidr, timeout=args.timeout, force=args.force)
+        elif args.method == "moxa":
+            print(f"[discovery] Active Moxa device-search broadcast sweep of {args.cidr} (UDP 4800)...")
+            devices = moxa_discover_scan(cidr=args.cidr, timeout=args.timeout, force=args.force)
         elif args.method == "knx":
             print("[discovery] Active KNXnet/IP multicast SEARCH sweep (UDP 3671, 224.0.23.12; --cidr ignored)...")
             devices = knxnet_search_scan(timeout=args.timeout)
+        elif args.method == "wsdiscovery":
+            print("[discovery] Active WS-Discovery multicast Probe sweep (UDP 3702, 239.255.255.250; --cidr ignored)...")
+            devices = wsdiscovery_probe_scan(timeout=args.timeout)
+        elif args.method == "ssdp":
+            print("[discovery] Active SSDP/UPnP M-SEARCH sweep (UDP 1900, 239.255.255.250; --cidr ignored)...")
+            devices = ssdp_msearch_scan(timeout=args.timeout)
         else:
             print(f"[discovery] Active ARP scan of {args.cidr} (interface: {args.iface or 'auto-detect'})...")
             devices = arp_scan(cidr=args.cidr, iface=args.iface, timeout=args.timeout, force=args.force)
     elif args.discover_mode == "sniff":
-        from core.passive import run_passive, correlate_cves
+        from core.passive import run_passive, correlate_cves, annotate_bootp_enip_cooccurrence
         native_dets: list = []
         matchers = None
         if getattr(args, "detections", False):
@@ -327,7 +440,13 @@ def run_discover(args: argparse.Namespace) -> int:
                 print(f"[detections] native matcher armed: {matchers['count']} pattern(s)")
         if args.pcap:
             print(f"[discovery] Passive dissection of {args.pcap} — zero packets sent...")
-            devices = run_passive(pcap=args.pcap, matchers=matchers, detections_out=native_dets)
+            try:
+                devices = run_passive(pcap=args.pcap, matchers=matchers, detections_out=native_dets,
+                                      comm_baseline_learn=getattr(args, "learn_comm_baseline", None),
+                                      comm_baseline=getattr(args, "comm_baseline", None))
+            except (FileNotFoundError, PermissionError) as exc:
+                print(f"[error] {exc}", file=sys.stderr)
+                return 1
         elif args.zeek_logs:
             from core.passive import ingest_zeek_logs
             print(f"[discovery] Ingesting Zeek/ICSNPP identity logs from {args.zeek_logs}...")
@@ -336,8 +455,11 @@ def run_discover(args: argparse.Namespace) -> int:
             print(f"[discovery] Passive SPAN/TAP capture on {args.span} for {args.window}s "
                   f"(RX-only, promiscuous, zero packets sent)...")
             devices = run_passive(iface=args.span, window=args.window,
-                                  matchers=matchers, detections_out=native_dets)
+                                  matchers=matchers, detections_out=native_dets,
+                                  comm_baseline_learn=getattr(args, "learn_comm_baseline", None),
+                                  comm_baseline=getattr(args, "comm_baseline", None))
         findings = correlate_cves(devices) if args.cve else []
+        findings += annotate_bootp_enip_cooccurrence(devices)   # asset-class tag, zero-packet, --cve-independent
         if getattr(args, "push_malcolm", None) and findings:
             _push_findings_to_malcolm(args.push_malcolm, findings,
                                       getattr(args, "malcolm_token", None), getattr(args, "malcolm_insecure", False))
@@ -384,8 +506,13 @@ def run_discover(args: argparse.Namespace) -> int:
         elif protocols is None or "sparkplug_b" in protocols:
             print("[discovery] Note: no --broker given — the sparkplug_b listener will fail "
                   "closed (no auto-discovery exists for a Sparkplug B broker address).")
+        pubsub_group = None
+        if args.pubsub_group:
+            ghost, _, gport = args.pubsub_group.partition(":")
+            pubsub_group = (ghost, int(gport) if gport else 4840)
         print(f"[discovery] Listening for {args.duration}s (interface: {args.iface or 'auto-detect'})...")
-        devices = passive_listen(duration=args.duration, iface=args.iface, protocols=protocols, sparkplug_broker=broker)
+        devices = passive_listen(duration=args.duration, iface=args.iface, protocols=protocols,
+                                 sparkplug_broker=broker, opcua_pubsub_group=pubsub_group)
 
     print(f"\n[discovery] {len(devices)} device(s) found.")
     if devices:
@@ -405,10 +532,40 @@ def run_discover(args: argparse.Namespace) -> int:
         print(f"\n[cve] {model_hits} model-confirmed advisory match(es); "
               f"{len(findings) - model_hits} vendor-wide (model not confirmed).")
 
+    # Threat-intel surfacing: when an offline STIX bundle is loaded (ICSSCANNER_STIX_BUNDLE), show the
+    # CVE-linked public context (actors/campaigns/malware) for each discovered device's likely CVEs.
+    # Class-level ATT&CK-technique context does not apply here -- discovery runs no checks, so there is
+    # no technique per device. Nothing prints without a bundle or a resolving CVE; this is correlation
+    # of open sources against the inventory, never attribution of a host to an actor.
+    from core.stix_feed import advisory_context
+    intel_lines = []
+    for d in devices:
+        seen = {"actors": [], "campaigns": [], "malware": []}
+        for cve in (d.extra.get("matched_cves") or []):
+            ctx = advisory_context(cve)
+            if not ctx:
+                continue
+            for key in seen:
+                for v in ctx.get(key, []):
+                    if v not in seen[key]:
+                        seen[key].append(v)
+        if any(seen.values()):
+            parts = [f"{key}: {', '.join(vals)}" for key, vals in seen.items() if vals]
+            intel_lines.append(f"  {d.ip:<16} {'  |  '.join(parts)}")
+    if intel_lines:
+        print("\n[intel] CVE-linked threat intel for discovered devices (offline STIX bundle):")
+        for line in intel_lines:
+            print(line)
+
     if getattr(args, "save_baseline", None):
         from core.baseline import save_baseline
         n = save_baseline(devices, args.save_baseline)
         print(f"\n[baseline] Saved {n} asset(s) to {args.save_baseline}")
+    if getattr(args, "learn_comm_baseline", None):
+        from core.comm_baseline import load_comm_baseline
+        prof = load_comm_baseline(args.learn_comm_baseline) or {"assets": {}}
+        print(f"\n[baseline] Learned communication baseline for {len(prof['assets'])} asset(s) "
+              f"-> {args.learn_comm_baseline}")
     if getattr(args, "baseline", None):
         from core.baseline import load_baseline, diff_baseline, render_text
         base = load_baseline(args.baseline)
@@ -459,7 +616,7 @@ def run_discover(args: argparse.Namespace) -> int:
         )
         log_path = logger.log_path
 
-    if args.html or args.csv or args.svg or args.json:
+    if args.html or args.csv or args.svg or args.json or args.sarif:
         from core.reporter import ScanReporter
 
         reporter = ScanReporter(args.output)
@@ -476,6 +633,8 @@ def run_discover(args: argparse.Namespace) -> int:
             print(f"[report] Findings HTML: {reporter.to_html(log_path=log_path)}")
         if findings and args.csv:
             print(f"[report] Findings CSV: {reporter.to_csv(log_path=log_path)}")
+        if findings and args.sarif:
+            print(f"[report] Findings SARIF: {reporter.to_sarif(log_path=log_path)}")
 
     return 0
 
@@ -535,6 +694,12 @@ def resolve_policy(args: argparse.Namespace) -> ScanPolicy:
         policy.report_html = True
     if args.report_csv:
         policy.report_csv = True
+    if args.report_sarif:
+        policy.report_sarif = True
+    if args.report_ocsf:
+        policy.report_ocsf = True
+    if args.report_pdf:
+        policy.report_pdf = True
     if args.include_evidence:
         policy.include_evidence = True
 
@@ -551,9 +716,119 @@ def select_checks(registry: CheckRegistry, policy: ScanPolicy) -> list[Check]:
     return selected
 
 
+def run_diff(args: argparse.Namespace) -> int:
+    """Compare two saved runs. With old/new omitted, auto-select the two newest matching runs in
+    --output (discovery logs for --discovery, check-finding logs otherwise). Reads local files only."""
+    from core.reporter import ScanReporter, render_diff_text
+
+    reporter = ScanReporter(args.output)
+    if args.old and args.new:
+        old, new = Path(args.old), Path(args.new)
+    else:
+        logs = sorted(reporter.output_dir.glob("icsscanner-*.jsonl"), reverse=True)
+        logs = [p for p in logs if ("discovery" in p.name) == bool(args.discovery)]
+        new = Path(args.new) if args.new else (logs[0] if logs else None)
+        old = Path(args.old) if args.old else (logs[1] if len(logs) > 1 else None)
+    if not old or not new:
+        print(f"[error] need two {'discovery' if args.discovery else 'finding'} runs to diff; "
+              f"found fewer in {args.output}. Pass the two log paths explicitly.", file=sys.stderr)
+        return 1
+    if not old.exists() or not new.exists():
+        print(f"[error] run not found: {old if not old.exists() else new}", file=sys.stderr)
+        return 1
+    try:
+        diff = reporter.diff_runs(old, new, discovery=args.discovery)
+    except ValueError as e:
+        print(f"[error] {e}", file=sys.stderr)
+        return 1
+    print(render_diff_text(diff))
+    if args.diff_json:
+        import json as _json
+        Path(args.diff_json).write_text(_json.dumps(diff, indent=2, default=str) + "\n",
+                                        encoding="utf-8")
+        print(f"\n[diff] wrote {args.diff_json}")
+    return 0
+
+
+def run_content(args: argparse.Namespace) -> int:
+    """content build/status/install/update. `update` downloads the latest pack from GitHub Releases
+    (public read-only HTTP, generic User-Agent); everything else is local."""
+    from core import content as C
+    cmd = args.content_cmd
+    if cmd == "status":
+        import json as _json
+        print(_json.dumps(C.status(), indent=2))
+        return 0
+    if cmd == "build":
+        rules = Path("detection-gen/output") if getattr(args, "with_rules", False) else None
+        tb = C.build_pack(args.pack_version or VERSION, args.out,
+                          tool_version=VERSION,
+                          rules_dir=rules if (rules and rules.is_dir()) else None)
+        print(f"[content] built {tb}")
+        return 0
+    try:
+        if cmd == "install":
+            m = C.install_pack(args.path)
+        else:  # update
+            m = (C.install_pack(args.from_path) if args.from_path
+                 else C.update_from_release(**({"repo": args.repo} if args.repo else {})))
+    except (ValueError, OSError) as e:
+        print(f"[content] error: {e}", file=sys.stderr)
+        return 1
+    print(f"[content] installed pack {m['pack_version']} ({m.get('check_count')} checks)")
+    return 0
+
+
+def run_schedule(args: argparse.Namespace) -> int:
+    """schedule add/list/remove/run-due/cron. Zero-transmit modes only; add_schedule refuses the rest."""
+    from core import schedule as S
+    store = S.load_store(args.store)
+    cmd = args.schedule_cmd
+    if cmd == "add":
+        try:
+            e = S.add_schedule(store, name=args.name, kind=args.kind,
+                               interval_minutes=args.every, args=args.args)
+        except ValueError as ex:
+            print(f"[schedule] {ex}", file=sys.stderr)
+            return 1
+        S.save_store(store, args.store)
+        print(f"[schedule] added {e['id']} ({e['kind']}, every {e['interval_minutes']}m)")
+        return 0
+    if cmd == "list":
+        print(S.render_list(store))
+        return 0
+    if cmd == "remove":
+        ok = S.remove_schedule(store, args.id)
+        S.save_store(store, args.store)
+        print(f"[schedule] {'removed ' + args.id if ok else 'no schedule ' + args.id}")
+        return 0 if ok else 1
+    if cmd == "run-due":
+        results = S.run_due(store)
+        S.save_store(store, args.store)
+        if not results:
+            print("[schedule] nothing due.")
+        for r in results:
+            print(f"[schedule] ran {r['id']} {r['name']}: {r['status']}")
+        return 0
+    if cmd == "cron":
+        print(S.cron_snippet(args.store, every_minutes=args.every_minutes))
+        return 0
+    return 2
+
+
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+
+    # `diff`, `content` and `schedule` manage local state (or a maintainer-side download); they
+    # run no active scan, so skip the active-scan warning. `schedule run-due` invokes `discover`,
+    # which prints its own passive notice.
+    if getattr(args, "command", None) == "diff":
+        return run_diff(args)
+    if getattr(args, "command", None) == "content":
+        return run_content(args)
+    if getattr(args, "command", None) == "schedule":
+        return run_schedule(args)
 
     # Passive discovery (listen / sniff) transmits NOTHING — don't show the active-scan warning.
     passive_mode = (getattr(args, "command", None) == "discover"
@@ -572,7 +847,7 @@ def main() -> int:
         print(f"[error] {e}", file=sys.stderr)
         return 1
 
-    checks_dir = Path(__file__).resolve().parent / "checks"
+    checks_dir = resolve_checks_dir()
     registry = CheckRegistry(checks_dir).load()
     selected = select_checks(registry, policy)
 
@@ -639,6 +914,21 @@ def main() -> int:
     if policy.report_csv:
         csv_path = reporter.to_csv(log_path=logger.log_path, include_evidence=policy.include_evidence)
         print(f"[report] CSV report: {csv_path}")
+    if policy.report_sarif:
+        sarif_path = reporter.to_sarif(log_path=logger.log_path, include_evidence=policy.include_evidence)
+        print(f"[report] SARIF report: {sarif_path}")
+    if policy.report_ocsf:
+        ocsf_path = reporter.to_ocsf(log_path=logger.log_path, include_evidence=policy.include_evidence)
+        print(f"[report] OCSF report: {ocsf_path}")
+    if policy.report_pdf:
+        # A missing PDF renderer is a report-delivery problem, not a scan failure: the scan already
+        # ran and every other artifact is written. Surface it and keep the exit code clean; to_pdf
+        # has already saved the print-ready HTML to render by hand.
+        try:
+            pdf_path = reporter.to_pdf(log_path=logger.log_path, include_evidence=policy.include_evidence)
+            print(f"[report] PDF report: {pdf_path}")
+        except RuntimeError as e:
+            print(f"[report] PDF not generated: {e}")
     return 0
 
 

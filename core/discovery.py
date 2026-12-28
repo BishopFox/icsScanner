@@ -541,6 +541,10 @@ def mqtt_active_scan(
                 extra={"port": port, "connack_return_code": fp.extra.get("connack_return_code")},
             )
 
+    # auto_sparkplug chains each anonymously-accepting broker into a short Sparkplug B passive listen.
+    # Gated on paho-mqtt being importable: passive_listen's Sparkplug listener subscribes via paho, so
+    # without it the chain is skipped rather than spending sparkplug_duration on a listener that can't
+    # subscribe. An explicit auto_sparkplug=True with paho absent is a no-op, not an error.
     if auto_sparkplug and mqtt is not None:
         anonymous_brokers = [ip for ip, d in devices.items() if d.extra.get("connack_return_code") == 0]
         for ip in anonymous_brokers:
@@ -569,10 +573,18 @@ _PROBE_SCAN_PORTS = {
     "fox_identity": 1911, "fox_tls_identity": 4911, "pcworx_identity": 1962, "iec61850_mms_identity": 102,
     "proconos_identity": 20547, "saia_sbus_identity": 5050, "c37118_identity": 4712,
     "hartip_identity": 5094, "crimson_identity": 789, "beckhoff_ads_identity": 48898,
+    "sixnet_bluetree_identity": 23, "sixnet_gateway_identity": 80,
     "ge_srtp_identity": 18245, "coap_identity": 5683, "amqp_identity": 5672,
     "ntcip_identity": 161, "lxi_vxi11_identity": 111, "lxi_http_identity": 80, "hsms_identity": 5000,
     "vtscada_http_identity": 80, "optommp_identity": 2001, "opto22_ftp_identity": 21, "atg_tls350_identity": 10001,
     "factorytalk_rna_identity": 4241,
+    # Device-server identity probes — each sends one read-only vendor discovery query over UDP.
+    "lantronix_identity": 30718,   # Lantronix LDP INF query (0x77FE) — device type + MAC
+    "digi_addp_identity": 2362,    # Digi ADDP discovery request (magic "DIGI") — MAC/firmware/model
+    # Microchip TCP/IP-stack "Announce" discovery (UDP 30303) — "what on this subnet answers the
+    # Announce query?". The probe matches the Tycon TPDIN model marker; built 2026-12-24 from a
+    # firmware-confirmed marker (checks/tycon/, lab-notes/tycon-firmware-sweep-2026-12-24.md).
+    "tycon_tpdin_identity": 30303,
 }
 # Safe default sweep set (TCP ICS protocols incl. the four built this arc: slmp/xgt/umas/s7comm).
 _DEFAULT_PROBE_SCAN = list(_PROBE_SCAN_PORTS.keys())
@@ -725,7 +737,7 @@ def factorytalk_rna_scan(
     thread pool (same shape as mqtt_active_scan(); see the module-level comment above for why a TCP
     handshake needs real concurrency rather than micom_courier_scan()'s UDP fire-and-collect).
     Records any host the probe resolves to RNA (confidence != "none" — high = session assigned,
-    medium = valid envelope but no session). Identity only: a hit is "RNA reachable", never a
+    low = valid envelope but no session). Identity only: a hit is "RNA reachable", never a
     vulnerability verdict — judging CVE-2020-5801/5802 is out of scope for a discovery sweep.
 
     Same /20-host safety cap as arp_scan()/mqtt_active_scan() (`force=True` to override) — this is an
@@ -958,6 +970,242 @@ def enip_list_identity_scan(cidr: str, timeout: float = 3.0, force: bool = False
                 extra={"protocol": "ethernetip", "port": port,
                        "model": fp.model, "firmware": fp.firmware, "serial": fp.serial,
                        **(fp.extra or {})},
+            )
+        return list(found.values())
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def bacnet_whois_scan(cidr: str, timeout: float = 3.0, force: bool = False,
+                      rate_limiter=None, port: int = 47808) -> list:
+    """Active BACnet/IP discovery: one UDP/47808 Who-Is (unconfirmed, no device-instance range, so
+    every device on the segment answers) broadcast to `cidr`'s broadcast address, collecting the I-Am
+    responses for `timeout` seconds -- one DiscoveredDevice per responding device. Who-Is / I-Am is
+    ASHRAE 135's standard discovery handshake (unconfirmed, read-only), and a global broadcast is its
+    canonical whole-segment sweep. Reuses the verified _bacnet_who_is() request and parse_bacnet_iam()
+    response decoder from core/fingerprint -- the same request and the same BVLL(4)+NPDU(2) strip the
+    unicast probe_bacnet_identity uses -- so no new wire format is introduced here. L2-segment reach
+    only (a broadcast does not route); for cross-subnet identification use the per-host
+    probe_bacnet_identity instead. Same /20 safety cap + force override as the other active sweeps;
+    benign, sends exactly one packet.
+    """
+    from core.fingerprint import _bacnet_who_is, lookup_bacnet_vendor, parse_bacnet_iam
+    network = ipaddress.ip_network(cidr, strict=False)
+    if network.num_addresses > MAX_HOSTS_WITHOUT_FORCE and not force:
+        raise ValueError(f"{cidr} has {network.num_addresses} addresses, over the "
+                         f"{MAX_HOSTS_WITHOUT_FORCE}-host cap for a BACnet broadcast — pass force=True.")
+    bcast = str(network.broadcast_address)
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_BROADCAST, 1)
+        sock.settimeout(0.5)
+        if rate_limiter is not None:
+            rate_limiter.acquire(bcast)
+        sock.sendto(_bacnet_who_is(), (bcast, port))
+        found: dict = {}
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                data, addr = sock.recvfrom(1500)
+            except _socket.timeout:
+                continue
+            except OSError:
+                break
+            ip = addr[0]
+            if ip in found or len(data) < 8:
+                continue
+            iam = parse_bacnet_iam(data[6:])  # strip BVLL(4)+NPDU(2), same as probe_bacnet_identity
+            if not iam or iam.get("device_id") is None:
+                continue
+            vendor_id = iam.get("vendor_id")
+            now = _now_iso()
+            found[ip] = DiscoveredDevice(
+                ip=ip, mac=None,
+                vendor=(lookup_bacnet_vendor(vendor_id) if vendor_id is not None else "unknown"),
+                method="bacnet_who_is_active",
+                first_seen=now, last_seen=now,
+                extra={"protocol": "bacnet", "port": port,
+                       "device_id": iam.get("device_id"), "vendor_id": vendor_id},
+            )
+        return list(found.values())
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def moxa_discover_scan(cidr: str, timeout: float = 3.0, force: bool = False,
+                       rate_limiter=None, port: int = 4800) -> list:
+    """Active Moxa device discovery: one UDP/4800 identify probe (the 8-byte function-code-0x01 search
+    request) broadcast to `cidr`'s broadcast address, collecting the 0x81 replies -> one DiscoveredDevice
+    per responding Moxa NPort / MGate / switch, keyed by IP and carrying the device MAC. The request and
+    the reply gate are verified against Metasploit's moxa_discover module (see parse_moxa_discovery); the
+    reply's model / IP / name fields are not decoded because no primary source documents their offsets.
+    L2-segment reach only (a broadcast does not route). Same /20 safety cap + force override and the same
+    single-packet posture as the other active broadcast sweeps; benign, read-only.
+    """
+    from core.fingerprint import _MOXA_DISCOVER_REQUEST, parse_moxa_discovery
+    network = ipaddress.ip_network(cidr, strict=False)
+    if network.num_addresses > MAX_HOSTS_WITHOUT_FORCE and not force:
+        raise ValueError(f"{cidr} has {network.num_addresses} addresses, over the "
+                         f"{MAX_HOSTS_WITHOUT_FORCE}-host cap for a Moxa broadcast — pass force=True.")
+    bcast = str(network.broadcast_address)
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_BROADCAST, 1)
+        sock.settimeout(0.5)
+        if rate_limiter is not None:
+            rate_limiter.acquire(bcast)
+        sock.sendto(_MOXA_DISCOVER_REQUEST, (bcast, port))
+        found: dict = {}
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                data, addr = sock.recvfrom(2048)
+            except _socket.timeout:
+                continue
+            except OSError:
+                break
+            ip = addr[0]
+            if ip in found:
+                continue
+            fp = parse_moxa_discovery(data)
+            if fp is None:
+                continue
+            now = _now_iso()
+            found[ip] = DiscoveredDevice(
+                ip=ip, mac=(fp.extra or {}).get("mac"),
+                vendor=fp.vendor or "unknown",
+                method="moxa_discover_active",
+                first_seen=now, last_seen=now,
+                extra={"protocol": "moxa", "port": port, **(fp.extra or {})},
+            )
+        return list(found.values())
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+_WSDISCOVERY_MCAST = "239.255.255.250"
+_WSDISCOVERY_PORT = 3702
+
+
+def wsdiscovery_probe_scan(timeout: float = 3.0, rate_limiter=None, mcast: str = _WSDISCOVERY_MCAST,
+                           port: int = _WSDISCOVERY_PORT, **_ignored) -> list:
+    """Active WS-Discovery: sends the two standard match-all Probe envelopes (OASIS 2009 for ONVIF
+    cameras + Microsoft 2005/04 for Windows hosts / network printers) to the WS-Discovery multicast
+    group 239.255.255.250:3702, collecting ProbeMatches for `timeout` seconds -> one DiscoveredDevice
+    per responding host (service XAddrs URL, endpoint uuid, ONVIF model/name/location scopes).
+    SOAP-over-UDP, read-only; multicast with TTL 1 so it stays on the local segment (L2-segment reach,
+    like knxnet_search_scan). Two packets sent, nothing else -- so no CIDR and no host cap apply; a
+    `cidr`/`iface` passed by the shared active-discover CLI is ignored. Parser:
+    core/fingerprint.parse_wsdiscovery_probematch (namespace-agnostic across both generations)."""
+    from core.fingerprint import (_build_wsdiscovery_probe_2009, _build_wsdiscovery_probe_2005,
+                                   parse_wsdiscovery_probematch)
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        try:
+            sock.setsockopt(_socket.IPPROTO_IP, _socket.IP_MULTICAST_TTL, 1)
+        except OSError:
+            pass
+        sock.settimeout(0.5)
+        for probe in (_build_wsdiscovery_probe_2009(), _build_wsdiscovery_probe_2005()):
+            if rate_limiter is not None:
+                rate_limiter.acquire(mcast)
+            try:
+                sock.sendto(probe, (mcast, port))
+            except OSError:
+                pass
+        found: dict = {}
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except _socket.timeout:
+                continue
+            except OSError:
+                break
+            ip = addr[0]
+            if ip in found:
+                continue
+            fp = parse_wsdiscovery_probematch(data)
+            if fp is None:
+                continue
+            now = _now_iso()
+            found[ip] = DiscoveredDevice(
+                ip=ip, mac=None, vendor=fp.vendor or "unknown",
+                method="wsdiscovery_probe_active", first_seen=now, last_seen=now,
+                extra={"port": port, "model": fp.model, **(fp.extra or {})},
+            )
+        return list(found.values())
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+_SSDP_MCAST = "239.255.255.250"
+_SSDP_PORT = 1900
+
+
+def ssdp_msearch_scan(timeout: float = 3.0, rate_limiter=None, mcast: str = _SSDP_MCAST,
+                      port: int = _SSDP_PORT, **_ignored) -> list:
+    """Active SSDP/UPnP discovery: one M-SEARCH (ST ssdp:all, MAN "ssdp:discover", MX 2) to the SSDP
+    multicast group 239.255.255.250:1900, collecting the HTTP/1.1 200 OK responses for `timeout`
+    seconds -> one DiscoveredDevice per responding host (USN/uuid, device/service type, description
+    LOCATION, SERVER banner). HTTP-over-UDP, read-only; multicast with TTL 1 (L2-segment reach). One
+    packet sent, nothing else -- no CIDR/host cap applies (like the KNX / WS-Discovery / mDNS scans); a
+    `cidr`/`iface` from the shared CLI is ignored. `timeout` should exceed MX (2s) so slow responders
+    are not missed. ssdp:all yields several responses per host; the first per IP is kept. Parser:
+    core/fingerprint.parse_ssdp_response."""
+    from core.fingerprint import _SSDP_MSEARCH_REQUEST, parse_ssdp_response
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        try:
+            sock.setsockopt(_socket.IPPROTO_IP, _socket.IP_MULTICAST_TTL, 1)
+        except OSError:
+            pass
+        sock.settimeout(0.5)
+        if rate_limiter is not None:
+            rate_limiter.acquire(mcast)
+        sock.sendto(_SSDP_MSEARCH_REQUEST, (mcast, port))
+        found: dict = {}
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                data, addr = sock.recvfrom(65535)
+            except _socket.timeout:
+                continue
+            except OSError:
+                break
+            ip = addr[0]
+            if ip in found:
+                continue
+            fp = parse_ssdp_response(data)
+            if fp is None:
+                continue
+            now = _now_iso()
+            found[ip] = DiscoveredDevice(
+                ip=ip, mac=None, vendor=fp.vendor or "unknown",
+                method="ssdp_msearch_active", first_seen=now, last_seen=now,
+                extra={"port": port, **(fp.extra or {})},
             )
         return list(found.values())
     finally:
@@ -1315,10 +1563,339 @@ def _listen_rasta(iface: str, stop_event: threading.Event, results: dict, lock: 
                 pass
 
 
+# ── Tier 1 zero-transmit L2 self-announce listeners (LLDP / CDP / PROFINET-DCP / GOOSE / SV / PTP) ──
+#
+# Each is pure receive, exactly like _listen_arp: an AF_PACKET raw socket bound to an interface that
+# NEVER sends a byte. The frame decoders are the validated parsers in core/passive.py (the same ones
+# the `discover sniff` pcap path uses), imported lazily inside the loop because core/passive imports
+# from this module, so a module-top import here would be circular. All fail closed without CAP_NET_RAW,
+# same posture as the ARP listener.
+
+
+def _l2_record_fingerprint(results: dict, lock: threading.Lock, frame: bytes, fr, method: str) -> None:
+    """Merge a FingerprintResult decoded from an L2 self-announce frame into `results`, keyed by the
+    frame's SOURCE MAC (the announcing device). Pulls an IP from a management-address / ip hint in the
+    parser's extra when present, and backfills vendor from the OUI when the parser left it unknown."""
+    src_mac = frame[6:12].hex(":")
+    extra = dict(getattr(fr, "extra", None) or {})
+    ip = extra.get("management_address") or extra.get("ip") or ""
+    vendor = fr.vendor if getattr(fr, "vendor", None) and fr.vendor != "unknown" else lookup_oui(src_mac)
+    now = _now_iso()
+    with lock:
+        existing = results.get(src_mac)
+        if existing is not None:
+            existing.last_seen = now
+            if ip and not existing.ip:
+                existing.ip = ip
+            existing.extra.update(extra)
+        else:
+            results[src_mac] = DiscoveredDevice(
+                ip=ip, mac=src_mac, vendor=vendor, method=method,
+                first_seen=now, last_seen=now, extra=extra,
+            )
+
+
+def _l2_passive_listen(
+    iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock,
+    *, ethertype: int, method: str, parser_name: str,
+    payload_only: bool = False, dest_mac: Optional[bytes] = None,
+) -> None:
+    """Shared receive-only L2 listen loop. Opens one AF_PACKET raw socket for `ethertype` (ETH_P_ALL
+    when the protocol has no unique EtherType, e.g. CDP's 802.3/SNAP framing, in which case `dest_mac`
+    filters to its multicast group), binds the interface, and reads frames until stopped. SENDS
+    NOTHING. `parser_name` is resolved lazily from core/passive to avoid the core.passive -> core.discovery
+    import cycle; `payload_only` strips the L2 header for a parser that takes the protocol payload (PTP)."""
+    try:
+        from core import passive as _passive
+    except Exception:
+        return
+    parser = getattr(_passive, parser_name, None)
+    if parser is None:
+        return
+    payload_off = getattr(_passive, "_l2_payload_off", None)
+    sock = None
+    try:
+        try:
+            sock = _socket.socket(_socket.AF_PACKET, _socket.SOCK_RAW, _socket.htons(ethertype))
+            sock.bind((iface, 0))
+        except (PermissionError, OSError, AttributeError):
+            return
+        sock.settimeout(0.5)
+        while not stop_event.is_set():
+            try:
+                frame = sock.recv(4096)
+            except OSError:
+                continue
+            if dest_mac is not None and frame[0:6] != dest_mac:
+                continue
+            arg = frame[payload_off(frame):] if (payload_only and payload_off) else frame
+            try:
+                fr = parser(arg)
+            except Exception:
+                continue
+            if fr is None:
+                continue
+            _l2_record_fingerprint(results, lock, frame, fr, method)
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _listen_lldp(iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock, **_kwargs) -> None:
+    """Zero-transmit LLDP listen (EtherType 0x88CC): switch / AP / PLC / phone chassis+port+system
+    identity and management address -- network topology for zero packets sent. See parse_lldp_frame."""
+    _l2_passive_listen(iface, stop_event, results, lock, ethertype=0x88CC,
+                       method="lldp_passive", parser_name="parse_lldp_frame")
+
+
+def _listen_cdp(iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock, **_kwargs) -> None:
+    """Zero-transmit CDP listen (Cisco Discovery Protocol, 802.3/SNAP to 01:00:0c:cc:cc:cc). CDP has no
+    unique EtherType, so this opens ETH_P_ALL and filters to the CDP multicast MAC. See parse_cdp_frame."""
+    _l2_passive_listen(iface, stop_event, results, lock, ethertype=0x0003,
+                       method="cdp_passive", parser_name="parse_cdp_frame",
+                       dest_mac=b"\x01\x00\x0c\xcc\xcc\xcc")
+
+
+def _listen_profinet_dcp(iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock, **_kwargs) -> None:
+    """Zero-transmit PROFINET-DCP listen (EtherType 0x8892): the station name / device / vendor id a
+    PROFINET device emits in its startup Hello and in Identify responses. See parse_profinet_dcp_frame."""
+    _l2_passive_listen(iface, stop_event, results, lock, ethertype=0x8892,
+                       method="profinet_dcp_passive", parser_name="parse_profinet_dcp_frame")
+
+
+def _listen_goose(iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock, **_kwargs) -> None:
+    """Zero-transmit IEC 61850 GOOSE listen (EtherType 0x88B8): publisher IED control-block / dataset
+    identity from the cyclic L2 multicast. Receive only. See parse_goose_frame."""
+    _l2_passive_listen(iface, stop_event, results, lock, ethertype=0x88B8,
+                       method="goose_passive", parser_name="parse_goose_frame")
+
+
+def _listen_sampled_values(iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock, **_kwargs) -> None:
+    """Zero-transmit IEC 61850 Sampled Values listen (EtherType 0x88BA): merging-unit svID identity
+    from the cyclic L2 multicast. Receive only. See parse_sv_frame."""
+    _l2_passive_listen(iface, stop_event, results, lock, ethertype=0x88BA,
+                       method="sv_passive", parser_name="parse_sv_frame")
+
+
+def _listen_ptp(iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock, **_kwargs) -> None:
+    """Zero-transmit IEEE 1588 PTP listen over L2 (EtherType 0x88F7): grandmaster / clock identity from
+    Announce messages. parse_ptp_message takes the PTP message, so the L2 header is stripped. Receive only."""
+    _l2_passive_listen(iface, stop_event, results, lock, ethertype=0x88F7,
+                       method="ptp_passive", parser_name="parse_ptp_message", payload_only=True)
+
+
+# ── Tier 2 one-IGMP-join multicast listen (send only the membership join, then receive) ──
+#
+# A single IGMP membership join (kernel-generated), then pure receive -- no application packet is ever
+# transmitted. This is the "one benign join, nothing else sent" posture the passive-listen sweep names
+# for cyclic multicast protocols. Only protocols whose multicast traffic carries a device IDENTITY an
+# existing parser decodes are wired here (OPC UA PubSub); bus-telegram multicasts like KNXnet routing
+# carry no identity and are intentionally left out.
+
+
+def _ip_record_fingerprint(results: dict, lock: threading.Lock, ip: str, fr, method: str) -> None:
+    """Merge a FingerprintResult decoded from a multicast datagram into `results`, keyed by the sending
+    publisher's IP (the datagram source address)."""
+    extra = dict(getattr(fr, "extra", None) or {})
+    now = _now_iso()
+    with lock:
+        existing = results.get(ip)
+        if existing is not None:
+            existing.last_seen = now
+            existing.extra.update(extra)
+        else:
+            results[ip] = DiscoveredDevice(
+                ip=ip, mac=None, vendor=(getattr(fr, "vendor", None) or "unknown"),
+                method=method, first_seen=now, last_seen=now, extra=extra,
+            )
+
+
+def _multicast_join_listen(iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock,
+                           *, group: str, port: int, parser, method: str) -> None:
+    """Join `group`:`port` with ONE IGMP membership request, then receive the cyclic multicast and feed
+    each datagram to `parser`. Sends no application data -- the only thing on the wire from us is the
+    kernel's IGMP join. Fails closed on bind/join failure (privilege, no multicast, non-Linux)."""
+    sock = None
+    try:
+        try:
+            sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+            sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+            sock.bind(("", port))
+            mreq = _socket.inet_aton(group) + _socket.inet_aton("0.0.0.0")
+            sock.setsockopt(_socket.IPPROTO_IP, _socket.IP_ADD_MEMBERSHIP, mreq)
+        except (PermissionError, OSError, AttributeError):
+            return
+        sock.settimeout(0.5)
+        while not stop_event.is_set():
+            try:
+                data, addr = sock.recvfrom(4096)
+            except OSError:
+                continue
+            try:
+                fr = parser(data)
+            except Exception:
+                continue
+            if fr is None:
+                continue
+            _ip_record_fingerprint(results, lock, addr[0], fr, method)
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _listen_opcua_pubsub(iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock,
+                         *, opcua_pubsub_group: Optional[tuple] = None, **_kwargs) -> None:
+    """One-IGMP-join passive listen for OPC UA PubSub (UADP NetworkMessage over UDP multicast): decodes
+    publisher id and writer-group / dataset-writer ids via parse_opcua_pubsub. Sends only the join, no
+    application packet. OPC UA PubSub has no spec-fixed multicast group, so `opcua_pubsub_group`
+    (host, port) must be supplied by the caller; without it this fails closed, the same posture the
+    Sparkplug listener takes toward its broker."""
+    if not opcua_pubsub_group:
+        return
+    try:
+        from core.passive import parse_opcua_pubsub
+    except Exception:
+        return
+    group, port = opcua_pubsub_group
+    _multicast_join_listen(iface, stop_event, results, lock, group=group, port=int(port),
+                           parser=parse_opcua_pubsub, method="opcua_pubsub_passive")
+
+
+def _listen_mdns(iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock, **_kwargs) -> None:
+    """One-IGMP-join passive listen for mDNS / DNS-SD (224.0.0.251:5353): records host names, advertised
+    service types, and TXT model / vendor hints from the multicast announcements that devices send
+    unsolicited. Sends only the membership join, no query -- reuses the _pa_mdns response parser the
+    pcap-ingest path uses (it takes a {"payload": bytes} packet dict, so this wraps each datagram)."""
+    try:
+        from core.passive import _pa_mdns
+    except Exception:
+        return
+
+    def _parse(data: bytes):
+        return _pa_mdns({"payload": data})
+
+    _multicast_join_listen(iface, stop_event, results, lock, group="224.0.0.251", port=5353,
+                           parser=_parse, method="mdns_passive")
+
+
+# ── Tier 1 zero-transmit IP-layer UDP self-announce listeners (BACnet I-Am / BOOTP-DHCP) ──
+#
+# These complete the Tier 1 set. Unlike the L2 listeners (matched on an EtherType) and the Tier 2
+# multicast listeners (which send one IGMP join), these match an IPv4/UDP broadcast port. They still
+# SEND NOTHING: an AF_PACKET raw socket receives, core/passive.decap() peels Ethernet/IP/UDP, and the
+# same per-protocol adapters the pcap path uses decode the payload. A bound UDP socket is deliberately
+# NOT used -- binding the privileged DHCP ports 67/68 needs root and collides with the host's own DHCP
+# client/server, so a raw receive that never binds a service port is the conflict-free, zero-transmit
+# choice, and it keeps the same CAP_NET_RAW fail-closed posture as the L2 family.
+
+
+def _ip_udp_decode_and_record(frame: bytes, decap, adapter, results: dict, lock: threading.Lock,
+                              *, ports: set, method: str, key_by: str) -> None:
+    """Handle one raw frame for an IP/UDP passive listener: decap it, keep it only if its UDP source
+    or destination port is in `ports`, decode with `adapter`, and record the device. `key_by="mac"`
+    keys by the Ethernet source (the announcing DHCP client/server); `key_by="ip"` keys by the
+    datagram source IP (the BACnet device's own address). Split out from the socket loop so the
+    port/key routing is unit-testable without CAP_NET_RAW. Never raises."""
+    try:
+        pkt = decap(frame)
+    except Exception:
+        return
+    if not pkt or pkt.get("l4") != "udp" or not pkt.get("payload"):
+        return
+    if pkt.get("dport") not in ports and pkt.get("sport") not in ports:
+        return
+    try:
+        fr = adapter(pkt)
+    except Exception:
+        return
+    if fr is None:
+        return
+    if key_by == "mac":
+        _l2_record_fingerprint(results, lock, frame, fr, method)
+    else:
+        ip = pkt.get("src_ip")
+        if ip and ip != "0.0.0.0":
+            _ip_record_fingerprint(results, lock, ip, fr, method)
+
+
+def _ip_udp_passive_listen(
+    iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock,
+    *, ports: set, adapter_name: str, method: str, key_by: str,
+) -> None:
+    """Shared receive-only AF_PACKET(ETH_P_IP) listen loop for a UDP broadcast identity protocol.
+    Opens a raw socket, then hands each frame to _ip_udp_decode_and_record. SENDS NOTHING; fails
+    closed without CAP_NET_RAW / on non-Linux."""
+    try:
+        from core import passive as _passive
+    except Exception:
+        return
+    decap = getattr(_passive, "decap", None)
+    adapter = getattr(_passive, adapter_name, None)
+    if decap is None or adapter is None:
+        return
+    sock = None
+    try:
+        try:
+            sock = _socket.socket(_socket.AF_PACKET, _socket.SOCK_RAW, _socket.htons(0x0800))  # ETH_P_IP
+            sock.bind((iface, 0))
+        except (PermissionError, OSError, AttributeError):
+            return
+        sock.settimeout(0.5)
+        while not stop_event.is_set():
+            try:
+                frame = sock.recv(65535)
+            except OSError:
+                continue
+            _ip_udp_decode_and_record(frame, decap, adapter, results, lock,
+                                      ports=ports, method=method, key_by=key_by)
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _listen_bacnet_iam(iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock, **_kwargs) -> None:
+    """Zero-transmit BACnet/IP I-Am listen (UDP 47808). BACnet devices broadcast an unsolicited I-Am on
+    power-up (ASHRAE 135); this records their device instance + vendor from those boot announcements with
+    no Who-Is sent. Decoder reused from the pcap path (_pa_bacnet -> _bacnet_apdu -> parse_bacnet_iam);
+    keyed by the device's own IP."""
+    _ip_udp_passive_listen(iface, stop_event, results, lock, ports={47808},
+                           adapter_name="_pa_bacnet", method="bacnet_iam_passive", key_by="ip")
+
+
+def _listen_bootp_dhcp(iface: str, stop_event: threading.Event, results: dict, lock: threading.Lock, **_kwargs) -> None:
+    """Zero-transmit BOOTP/DHCP listen (UDP 67/68). Passively fingerprints the client or server from the
+    broadcast DISCOVER / OFFER / REQUEST / ACK already on the wire (hostname, vendor-class id, etc.),
+    keyed by the announcing device's MAC. Decoder reused from the pcap path (parse_bootp_frame)."""
+    _ip_udp_passive_listen(iface, stop_event, results, lock, ports={67, 68},
+                           adapter_name="_pa_bootp_dhcp", method="dhcp_passive", key_by="mac")
+
+
 PASSIVE_LISTENERS: dict[str, Callable] = {
     "arp": _listen_arp,
     "sparkplug_b": _listen_sparkplug,
     "rasta": _listen_rasta,
+    # Tier 1 zero-transmit L2 self-announce listeners (parsers reused from core/passive.py):
+    "lldp": _listen_lldp,
+    "cdp": _listen_cdp,
+    "profinet_dcp": _listen_profinet_dcp,
+    "goose": _listen_goose,
+    "sv": _listen_sampled_values,
+    "ptp": _listen_ptp,
+    # Tier 1 zero-transmit IP-layer UDP self-announce listeners (raw receive, matched on UDP port):
+    "bacnet_iam": _listen_bacnet_iam,
+    "dhcp": _listen_bootp_dhcp,
+    # Tier 2 one-IGMP-join multicast listen (join only, then receive):
+    "opcua_pubsub": _listen_opcua_pubsub,
+    "mdns": _listen_mdns,
 }
 
 
@@ -1327,6 +1904,7 @@ def passive_listen(
     iface: Optional[str] = None,
     protocols: Optional[list] = None,
     sparkplug_broker: Optional[tuple] = None,
+    opcua_pubsub_group: Optional[tuple] = None,
 ) -> list:
     """Runs every requested listener in PASSIVE_LISTENERS concurrently for exactly `duration`
     seconds, then stops all of them and returns the merged device list.
@@ -1355,7 +1933,7 @@ def passive_listen(
         t = threading.Thread(
             target=listener,
             args=(iface, stop_event, results, lock),
-            kwargs={"sparkplug_broker": sparkplug_broker},
+            kwargs={"sparkplug_broker": sparkplug_broker, "opcua_pubsub_group": opcua_pubsub_group},
             daemon=True,
         )
         t.start()

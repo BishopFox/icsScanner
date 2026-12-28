@@ -77,7 +77,7 @@ def parse_crestron_cip_udp(data: bytes):
         extra["device_name"] = name
     return FingerprintResult(vendor="Crestron", model=model,
                              firmware=ver.group(1) if ver else "unknown",
-                             confidence="medium", method="crestron_cip_udp", extra=extra)
+                             confidence="low", method="crestron_cip_udp", extra=extra)
 
 
 def probe_crestron_cip_identity(host: str, port: int = CRESTRON_CIP_PORT, timeout: float = 4.0):

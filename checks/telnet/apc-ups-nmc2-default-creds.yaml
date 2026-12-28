@@ -48,6 +48,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's own Telnet login attempts using the documented factory credentials for the 2 CLI-capable default account roles (apc:apc Administrator, device:apc Device User) on an APC UPS Network Management Card 2"
+    match: any
     patterns:
       - context: request
         bytes: "apc\\r\\napc\\r\\n"

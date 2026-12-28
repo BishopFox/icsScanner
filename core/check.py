@@ -41,6 +41,15 @@ class DisclosureStatus(str, Enum):
     PUBLIC = "public"
 
 
+# The disclosure states a check may ship publicly under: already public, or disclosed with a fix
+# out. This is the ONE authoritative definition — core/registry.py:shippable() and
+# scripts/health_check.py import it. Two tools that deliberately avoid importing `core` keep a raw
+# string copy, held in step by tests/smoke_test_disclosure_guard_sync.py: scripts/export_public.py
+# (fail-closed; a core import error must never be able to widen the export) and
+# detection-gen/core/check_loader.py (standalone; its own `core` package shadows this one).
+SHIPPABLE_DISCLOSURE_STATUSES = frozenset({DisclosureStatus.PUBLIC, DisclosureStatus.DISCLOSED_FIXED})
+
+
 class Confidence(str, Enum):
     """A check's `confidence` in CheckMetadata is a CEILING (decided 2026-08-12) — a run can
     report at or below it, never above. See ../01-METHODOLOGY-AND-CHECKLISTS.md."""
@@ -149,6 +158,14 @@ class CheckMetadata:
     # code reads this field, same purely-descriptive contract as detection_hints above. `summary`
     # is a short list-view restatement of the (often much longer, research-history-heavy)
     # `description` field; `steps`, when present, is the sourced procedure verbatim.
+    out_of_scope_reference: Optional[dict] = None  # {category, reason} — a candidate for a CVE that
+    # can NEVER become a network-device check, for a reason distinct from physical_access_reference
+    # (local keypad/HMI) and not_automatable_reference (a credential that can't be automated):
+    # the vulnerable component is PC/engineering/design software, not a device service
+    # (category "client-software"), or the attack vector is local/physical on the host or device with
+    # no network-reachable path (category "local-only", CVSS AV:L/AV:P). Purely descriptive, read-only
+    # (same contract as detection_hints / physical_access_reference — no probe reads it); it tells a
+    # future promotion/triage pass this stub is parked by design, not "not built yet". (added 2026-12-13)
 
     def is_candidate(self) -> bool:
         """True for a metadata-only stub with no probe implemented yet — the shape a CVE-feed

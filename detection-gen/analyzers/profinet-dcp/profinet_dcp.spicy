@@ -1,0 +1,44 @@
+# Spicy grammar for PROFINET DCP (Discovery and Configuration Protocol).
+#
+# PROFINET DCP rides directly on Ethernet as EtherType 0x8892 (PROFINET real-time) with no IP layer,
+# so it is invisible to Zeek's connection-based analyzers and to Suricata rules (both are IP/L4+).
+# This is registered as a Zeek PACKET analyzer under EtherType 0x8892 (see profinet_dcp.evt), so it
+# receives the frame payload beginning at the PROFINET FrameID, right after the 14-byte Ethernet
+# header the parent analyzer has already consumed.
+#
+# EtherType 0x8892 carries ALL PROFINET real-time traffic, including high-rate cyclic IO data whose
+# FrameIDs sit in a different range. This grammar parses the DCP body ONLY for the Get/Set FrameID
+# (0xFEFD); for any other FrameID it reads the 2-byte FrameID and stops, so cyclic RT frames are not
+# misparsed and raise no event.
+#
+# Wire layout verified against Wireshark's packet-pn-dcp.c and the frame this scanner's own
+# core/fingerprint.py::_dcp_set_signal_request() emits (checks/profinet/native/).
+
+module PROFINET_DCP;
+
+# DCP ServiceID / ServiceType (PN-DCP spec). Set=4, Request=0 is the unauthenticated-write case
+# PISA-001 is about (profinet-dcp-set-unauthenticated-signal).
+const ServiceID_Get = 3;
+const ServiceID_Set = 4;
+const ServiceType_Request = 0;
+
+const FrameID_GetSet = 0xfefd;
+
+# The Get/Set PDU: a fixed 10-byte header followed by one or more blocks. For detection we need the
+# service identity and the first block's option/sub-option (e.g. Control/Signal, Device/NameOfStation).
+type GetSetPDU = unit {
+    service_id:      uint8;
+    service_type:    uint8;
+    xid:             uint32;
+    response_delay:  uint16;   # "reserved" on a request
+    data_length:     uint16;
+    option:          uint8;
+    suboption:       uint8;
+};
+
+public type Frame = unit {
+    # PROFINET is big-endian on the wire; Spicy parses integers in network (big-endian) byte order
+    # by default, which is what we want, so no explicit %byte-order is needed.
+    frame_id:  uint16;
+    getset:    GetSetPDU if (self.frame_id == FrameID_GetSet);
+};

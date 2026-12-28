@@ -1,0 +1,49 @@
+# Candidate stub -- detection-only, NOT executable (no `kind`, no fingerprint_precondition, no
+# probe). Carries `detection_hints:` for detection-gen only, per the "CANDIDATES WITH HINTS"
+# convention in detection-gen/core/check_loader.py. No active probe exists or is planned: a Reset
+# Process command reinitializes a live controlled station, outside this project's safety posture.
+# Companion to checks/iec104/iec104-controlled-station-unauthenticated-access.yaml, which covers the
+# C_SC/C_DC/C_RC/C_SE control commands; this one covers the Reset Process system command.
+#
+# Protocol-level characteristic of IEC 60870-5-104 itself. The Reset Process command (C_RP_NA_1,
+# type identification 105 = 0x69) reinitializes the controlled station with no authentication. Type
+# 105 is a single-object, non-sequence system command carrying a one-byte qualifier of reset process
+# (IEC 60870-5-101/104 system-information control direction; confirmed consistent across vendor ASDU
+# tables, e.g. Kaspersky KICS and multiple relay manuals).
+#
+# Byte-pattern derivation: same APCI framing as the sibling control-command check. An I-format APDU
+# starts with 0x68, a 1-byte length, then 4 control octets, then the ASDU: type id, variable
+# structure qualifier (VSQ), cause of transmission, common address, then the information object. The
+# pattern anchors on 0x68, a plausible length, the control octets, type id 0x69, and VSQ 0x01 (single
+# information object), matching the sibling check's structure.
+
+check_id: candidate-iec104-reset-process-command
+protocol: iec104
+disclosure_status: public
+destructive: false
+confidence: high
+severity: >-
+  Medium (protocol-level unauthenticated station reinitialization; no per-vendor CVE -- IEC 104 has
+  no native authentication). A Reset Process command reinitializes the controlled station. Impact is
+  availability; severity is the exposure's, not a verdict on any single observed packet.
+description: >
+  The IEC 60870-5-104 Reset Process command (C_RP_NA_1, type id 105) reinitializes a controlled
+  station without authentication. Detection-only: no active probe exists or is planned, since the
+  command acts on a live station.
+detection_hints:
+  transport: tcp
+  app_protocol: iec104
+  mitre_attack_id: T0816
+  analytic_story: "ICS Denial of Service"
+  broad:
+    description: >-
+      An IEC 60870-5-104 Reset Process command (C_RP_NA_1, type id 0x69) toward a controlled station:
+      APCI start 0x68, a plausible APDU length, the I-format control octets, type id 0x69, and VSQ
+      0x01 (single information object). On a station reachable without authentication this
+      reinitializes the process.
+    patterns:
+      - context: request
+        regex: '\x68[\x04-\x14]..[\x00\x02].\x69\x01'
+references:
+  - "IEC 60870-5-104 / IEC 60870-5-101, C_RP_NA_1 (type identification 105) Reset Process Command"
+  - "MITRE ATT&CK for ICS T0816 - Device Restart/Shutdown"

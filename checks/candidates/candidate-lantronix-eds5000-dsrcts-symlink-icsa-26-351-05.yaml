@@ -1,0 +1,50 @@
+# Candidate stub — ICSA build-queue sweep 2026-12-24 (scripts/csaf_coverage_gap.py). NOT executable
+# (no `kind`). Lantronix EDS5000 Device Server, CISA ICSA-26-351-05 (released 2026-12-17), reported
+# by Bhaveshkumar Parmar (RAY).
+#
+# WHY A CANDIDATE, NOT ARMED: the finding is an unauthenticated arbitrary-file-write (symlink
+# following) reachable on TCP 8887, which is genuinely dangerous to probe — the dsrcts_server service
+# creates/overwrites files under /var/run/ as root from the data it is sent, so touching it at all
+# risks writing to the target. A safe armed check would need a read-only way to confirm the service
+# WITHOUT sending it a port+data payload, which the advisory does not describe. The lantronix_identity
+# LDP fingerprint (UDP 30718) identifies the device server safely; it does not touch 8887.
+#
+# THE FINDING (1 CVE; affected: EDS5000 Device Server Firmware <2.3.0.1R1; fixed 2.3.0.1R1). CVSS
+# copied from the advisory, never re-scored:
+#   CVE-2026-147700  CWE-59 link following (improper link resolution before file access): the
+#                    dsrcts_server service listens on TCP 8887 with NO authentication, accepts a port
+#                    number and data, and creates files under /var/run/ as root without validating
+#                    existing symlinks — a remote unauthenticated attacker can use a pre-existing
+#                    symlink to write attacker-controlled content as root. CVSS3.1 7.4
+#                    AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:H (CVSS4 8.3 AV:N/AC:H/AT:N/PR:N/UI:N).
+# TO RE-ARM: do NOT send dsrcts_server (TCP 8887) a port+data payload — that is the write primitive
+# itself. The vuln is a state-changing file write and stays a human-invoked standalone script. If a
+# purely read-only presence signal for 8887/dsrcts is ever confirmed (a banner or handshake that
+# writes nothing), an identity-only exposure check could be considered; absent that, the safe armed
+# coverage is the separate UDP-30718 lantronix_identity fingerprint, which never touches 8887.
+
+check_id: candidate-lantronix-eds5000-dsrcts-symlink-icsa-26-351-05
+protocol: lantronix
+cve_id: CVE-2026-147700
+severity: "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:H (7.4 HIGH) — CVE-2026-147700 per CISA ICSA-26-351-05. Scores copied from the advisory, never re-scored."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  version:
+    fixed: "2.3.0.1"
+  protocol_probe: lantronix_identity
+description: >
+  Lantronix EDS5000 Device Server, CISA ICSA-26-351-05 (CVE-2026-147700, CWE-59 link following): the
+  dsrcts_server service listens on TCP 8887 with no authentication and creates/overwrites files under
+  /var/run/ as root from a supplied port number and data, without validating existing symbolic links.
+  A remote unauthenticated attacker can use a pre-existing symlink to write attacker-controlled
+  content as root. Affected EDS5000 Device Server firmware <2.3.0.1R1; fixed 2.3.0.1R1. Candidate
+  only — the write primitive IS the payload the service expects on 8887, so a check cannot confirm
+  the vulnerability without risking a write to the target; it stays a human-invoked standalone
+  script. The separate UDP-30718 lantronix_identity fingerprint identifies the EDS5000 safely and
+  never touches TCP 8887.
+advisory_url: "https://www.cisa.gov/news-events/ics-advisories/icsa-26-351-05"
+references:
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-351-05"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-147700"
