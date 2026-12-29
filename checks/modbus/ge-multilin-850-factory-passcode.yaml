@@ -29,6 +29,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's own read of the GE Multilin 850 Administrator password holding registers (0xF32D), and its Administrator-login write fallback (0xF322, role='Administrator', password='0')"
+    match: any
     patterns:
       - context: request
         bytes: "\\xfe\\x03\\xf3\\x2d\\x00\\x0b"

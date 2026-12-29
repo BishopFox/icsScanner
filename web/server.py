@@ -36,6 +36,7 @@ import yaml
 import icsscanner
 from core.credential_list import build_credential_entries
 from core.not_automatable_list import build_not_automatable_entries
+from core.out_of_scope_list import build_out_of_scope_entries
 from core.discovery import (PASSIVE_LISTENERS, _DEFAULT_PROBE_SCAN, arp_scan, micom_courier_scan,
                             mqtt_active_scan, passive_listen, protocol_probe_scan, codesys_v3_broadcast_scan,
                             factorytalk_rna_scan)
@@ -96,7 +97,7 @@ class DiscoveryJob:
 
     def __init__(self, job_id: str):
         self.id = job_id
-        self.status = "pending"  # pending -> running -> done | error
+        self.status = "pending"  # pending -> running -> done | error | cancelled
         self.created_at = time.time()
         self.devices: list = []
         self.findings: list = []
@@ -104,6 +105,7 @@ class DiscoveryJob:
         self.log_path: Optional[str] = None      # JSONL run log, for downloadable HTML/CSV reports
         self.last_update: float = time.time()    # last time this job made progress (for hung-vs-long-running)
         self.error: Optional[str] = None
+        self.cancel_requested = False   # set by /api/discover-jobs/<id>/cancel; polled by the capture loop
 
 
 class DiscoveryJobStore:
@@ -188,7 +190,8 @@ def _run_discovery_job(job: DiscoveryJob, body: dict) -> None:
             )
         elif mode == "sniff":
             # Passive SPAN/TAP or pcap capture, or Zeek/ICSNPP log ingest — transmits nothing.
-            from core.passive import run_passive, correlate_cves, ingest_zeek_logs
+            from core.passive import (run_passive, correlate_cves, ingest_zeek_logs,
+                                       annotate_bootp_enip_cooccurrence)
             source = body.get("source")
             native_dets: list = []
             matchers = None
@@ -205,18 +208,29 @@ def _run_discovery_job(job: DiscoveryJob, body: dict) -> None:
                     from core.detections import summarize_detections
                     job.detections = summarize_detections([d.as_dict() for d in dets], job.devices)
 
+            _keep_going = lambda: not job.cancel_requested  # cooperative cancel, polled per frame
             if source == "pcap":
                 devices = run_passive(pcap=body["pcap"], matchers=matchers,
-                                      detections_out=native_dets, on_progress=_progress)
+                                      detections_out=native_dets, on_progress=_progress,
+                                      should_continue=_keep_going)
             elif source == "zeek_logs":
                 devices = ingest_zeek_logs(body["zeek_logs"])
             else:  # live SPAN/TAP interface
                 devices = run_passive(iface=body.get("iface") or None,
                                       window=float(body.get("window", 60.0)),
                                       matchers=matchers, detections_out=native_dets,
-                                      on_progress=_progress)
+                                      on_progress=_progress, should_continue=_keep_going)
+            if job.cancel_requested:
+                # Stopped early: keep the partial inventory already streamed to the UI, skip the
+                # post-capture CVE/co-occurrence/detection roll-ups, and mark the job cancelled.
+                job.devices = [d.as_dict() for d in devices]
+                job.status = "cancelled"
+                return
+            cooc = annotate_bootp_enip_cooccurrence(devices)   # asset-class tag, zero-packet, cve-independent
             if body.get("cve"):
                 job.findings = correlate_cves(devices)  # annotates each device's matched_cves too
+            if cooc:
+                job.findings = (job.findings or []) + cooc
             if native_dets:
                 from core.detections import summarize_detections
                 job.detections = summarize_detections(
@@ -432,6 +446,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, build_not_automatable_entries(registry))
             return
 
+        if path == "/api/out-of-scope":
+            # Read-only reference data for the Out of Scope tab — candidate stubs for CVEs that can
+            # never become a network-device check: the vulnerable component is PC/engineering/design
+            # software (category client-software), or the attack vector is local/physical with no
+            # network path (local-only). No probing capability; only reads static candidate YAML.
+            registry = CheckRegistry(CHECKS_DIR).load()
+            self._send_json(200, build_out_of_scope_entries(registry))
+            return
+
         if path == "/api/discover-listeners":
             self._send_json(200, {"protocols": sorted(PASSIVE_LISTENERS.keys())})
             return
@@ -444,24 +467,31 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, {"probes": names, "notes": notes})
             return
 
-        if path.startswith("/api/discover-jobs/") and (path.endswith("/report.html") or path.endswith("/report.csv")):
-            is_html = path.endswith("/report.html")
-            suffix = "/report.html" if is_html else "/report.csv"
-            job_id = path[len("/api/discover-jobs/"): -len(suffix)]
+        if path.startswith("/api/discover-jobs/") and path.rsplit("/", 1)[-1] in (
+                "report.html", "report.csv", "report.sarif"):
+            fmt = path.rsplit("/", 1)[-1]
+            job_id = path[len("/api/discover-jobs/"): -len("/" + fmt)]
             job = DISCOVERY_JOBS.get(job_id)
             if job is None or not job.log_path or not Path(job.log_path).exists():
                 self._send_json(404, {"error": "no downloadable report for this discovery job"})
                 return
             reporter = ScanReporter(str(Path(job.log_path).parent))
+            # html/csv download the device inventory; sarif is a findings format (SARIF 2.1.0), so it
+            # renders the CVE findings — a job with no findings returns a clean 404, not an empty file.
+            writers = {
+                "report.html": (reporter.to_discovery_html, "text/html; charset=utf-8"),
+                "report.csv": (reporter.to_discovery_csv, "text/csv"),
+                "report.sarif": (reporter.to_sarif, "application/sarif+json"),
+            }
+            writer, ctype = writers[fmt]
             try:
-                out_path = (reporter.to_discovery_html if is_html
-                            else reporter.to_discovery_csv)(log_path=Path(job.log_path))
+                out_path = writer(log_path=Path(job.log_path))
             except ValueError as e:
                 self._send_json(404, {"error": str(e)})
                 return
             out_body = out_path.read_bytes()
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8" if is_html else "text/csv")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Disposition", f'attachment; filename="{out_path.name}"')
             self.send_header("Content-Length", str(len(out_body)))
             self.end_headers()
@@ -509,10 +539,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 return
 
-            if rest.endswith("/report.html") or rest.endswith("/report.csv"):
-                is_html = rest.endswith("/report.html")
-                suffix = "/report.html" if is_html else "/report.csv"
-                job = JOBS.get(rest[: -len(suffix)])
+            if rest.rsplit("/", 1)[-1] in ("report.html", "report.csv", "report.sarif"):
+                fmt = rest.rsplit("/", 1)[-1]
+                job = JOBS.get(rest[: -len("/" + fmt)])
                 if job is None:
                     self._send_json(404, {"error": "no such job"})
                     return
@@ -525,11 +554,14 @@ class Handler(BaseHTTPRequestHandler):
                 # report for casual sharing and a full one on request, no re-scan needed.
                 include_evidence = query.get("include_evidence", ["0"])[0].lower() in ("1", "true")
                 reporter = ScanReporter(str(Path(job.log_path).parent))
+                writers = {
+                    "report.html": (reporter.to_html, "text/html; charset=utf-8"),
+                    "report.csv": (reporter.to_csv, "text/csv"),
+                    "report.sarif": (reporter.to_sarif, "application/sarif+json"),
+                }
+                writer, ctype = writers[fmt]
                 try:
-                    if is_html:
-                        out_path = reporter.to_html(log_path=Path(job.log_path), include_evidence=include_evidence)
-                    else:
-                        out_path = reporter.to_csv(log_path=Path(job.log_path), include_evidence=include_evidence)
+                    out_path = writer(log_path=Path(job.log_path), include_evidence=include_evidence)
                 except ValueError as e:
                     self._send_json(404, {"error": str(e)})
                     return
@@ -537,10 +569,7 @@ class Handler(BaseHTTPRequestHandler):
                 # itself is the durable artifact, the report is cheap to rebuild, not cached.
                 out_body = out_path.read_bytes()
                 self.send_response(200)
-                self.send_header(
-                    "Content-Type",
-                    "text/html; charset=utf-8" if is_html else "text/csv",
-                )
+                self.send_header("Content-Type", ctype)
                 self.send_header("Content-Disposition", f'attachment; filename="{out_path.name}"')
                 self.send_header("Content-Length", str(len(out_body)))
                 self.end_headers()
@@ -591,6 +620,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/api/upload-pcap":
             self._handle_pcap_upload()
+            return
+        if self.path.startswith("/api/discover-jobs/") and self.path.endswith("/cancel"):
+            job_id = self.path[len("/api/discover-jobs/"): -len("/cancel")]
+            job = DISCOVERY_JOBS.get(job_id)
+            if job is None:
+                self._send_json(404, {"error": f"no such discovery job {job_id!r}"})
+                return
+            # Cooperative: the capture loop polls cancel_requested once per frame and stops. Idempotent,
+            # and a no-op once the job is already done/errored/cancelled.
+            if job.status in ("pending", "running"):
+                job.cancel_requested = True
+            self._send_json(200, {"id": job.id, "status": job.status, "cancel_requested": job.cancel_requested})
             return
         if self.path not in ("/api/scan", "/api/discover"):
             self._send_json(404, {"error": "not found"})

@@ -1,0 +1,40 @@
+# PROMOTED from candidates 2026-10-07 — disclosure SENT 2026-10-07 to Phoenix Contact PSIRT (joint
+# w/ Zoe Duncan) -> disclosure_status disclosed-pending-fix. Mechanism confirmed from firmware: the
+# admin SSH account's /etc/shadow hash cracks to the literal password "admin" (Python crypt, FW
+# TCR3002T v3.08.3 + v3.09.3). CONDITIONAL (confidence low): this product's cfg_sshd() never passes
+# dropbear's blank-password flag, so SSH management must have been ENABLED by an operator for this to
+# be reachable (unlike the sibling TC ROUTER 4000 finding). Real and valid where SSH is on.
+check_id: ssh-phoenix-contact-tcr3002t-cc1101t-admin-admin
+protocol: ssh
+kind: native
+module: checks.ssh.native.ssh_default_creds
+destructive: true
+risk_reason: ["login"]  # SSH login attempt; no device write
+disclosure_status: public  # TRIAGE 2026-11-05 (Phoenix PSIRT, F3): vendor confirms admin/admin is an initial provisioning credential present only in factory state, auto-disabled after the mandatory first-login commissioning (manual 4.2/4.3) — not a permanent backdoor. Not CVE'd, not embargoed -> released. Check uses ssh_default_creds (CONFIRMs only on a real admin/admin login = fail-closed); detects a device still in the provisioning-state admin/admin-SSH window.
+confidence: low
+fingerprint_precondition:
+  vendor: "Phoenix Contact"
+  product: "TC-ROUTER (TCR3002T-4G) / 1101-TX/TX (CC1101T-TXTX) — OpenWrt 22.03-based cellular/transit routers"
+params:
+  credentials:
+    - ["admin", "admin"]
+detection_hints:
+  transport: tcp
+  app_protocol: ssh
+  mitre_attack_id: T0812
+  analytic_story: "ICS Default Credentials"
+  narrow:
+    description: "No narrow wire-level signature — SSH encrypts the session after key exchange, so the admin/admin login this scanner sends is not visible as a plaintext pattern."
+    patterns: []
+  broad:
+    description: "SSH authentication attempts against a Phoenix Contact TCR3002T/CC1101T from a single source in a short window (credential-guessing pass)."
+    patterns:
+      - context: request
+        regex: "SSH-2\\.0-"
+references:
+  - "This project's firmware analysis (disclosed to Phoenix Contact PSIRT 2026-10-07): /etc/shadow admin hash cracked to 'admin' (FW_TCR3002T_v3.08.3 / v3.09.3)"
+description: >
+  Phoenix Contact TC-ROUTER (TCR3002T-4G) and 1101-TX/TX (CC1101T-TXTX) ship an admin SSH account
+  whose /etc/shadow hash cracks to the literal password "admin". Reachable only where SSH management
+  has been enabled (not the factory default on this line — hence confidence low), but a real valid
+  credential where it is. Disclosed to Phoenix Contact PSIRT 2026-10-07 (joint finding); awaiting fix.

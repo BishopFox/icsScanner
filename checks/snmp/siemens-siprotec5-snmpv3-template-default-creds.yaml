@@ -86,6 +86,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's own SNMPv3 USM request's msgUserName field (username 'initial', 'templateMD5', or 'templateSHA') — verified by executing the module's own _tlv() BER encoder directly, not hand-derived"
+    match: any
     patterns:
       - context: request
         regex: "\\x04\\x07initial"
@@ -95,6 +96,7 @@ detection_hints:
         regex: "\\x04\\x0btemplateSHA"
   broad:
     description: "Any SNMPv3 USM request against a SIPROTEC 5 device carrying either the noAuthNoPriv msgFlags pattern (0x04, this executor's noauth_usernames probe) or the authNoPriv pattern (0x05, authFlag set, privFlag clear — the templateMD5/templateSHA probe) — the vulnerability class (factory-default SNMPv3 credentials), not the specific guessed value"
+    match: any
     patterns:
       - context: request
         regex: "\\x04\\x01\\x04"

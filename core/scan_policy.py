@@ -36,6 +36,7 @@ class ScanPolicy:
     output_dir: str = "./output"
     report_html: bool = False
     report_csv: bool = False
+    report_sarif: bool = False
     include_evidence: bool = False
 
 
@@ -70,5 +71,6 @@ def load_scan_policy(path: Union[str, Path]) -> ScanPolicy:
         output_dir=data.get("output_dir", "./output"),
         report_html=bool(data.get("report_html", False)),
         report_csv=bool(data.get("report_csv", False)),
+        report_sarif=bool(data.get("report_sarif", False)),
         include_evidence=bool(data.get("include_evidence", False)),
     )

@@ -5,7 +5,7 @@
 # THE FINDING: direct firmware analysis across FIVE Moxa "IA-series" ARM embedded-computer
 # firmware images (all JFFS2, all extracted with `jefferson`) found the exact SAME DES-crypt
 # `/etc/shadow` root hash, byte-for-byte identical, in every one:
-#   root:gs5hdcM0NRKeI:...
+#   root:<hash>:...
 # confirmed in: moxa-ia240-series-linux-firmware-v1.10.zip (2019), moxa-ia260-series-linux-
 # firmware-v1.1.zip (2012), moxa-ia261-i-ia262-i-series-for-ia261-firmware-v1.1.zip (2012),
 # moxa-ia261-i-ia262-i-series-for-ia262-firmware-v1.1.zip (2012), and moxa-ia3341-series-linux-
@@ -29,7 +29,7 @@
 # UPDATE 2026-09-17 (ingest batch 7): SCOPE EXTENDS TO A NEW PRODUCT CATEGORY -- Moxa's ioPAC
 # industrial Programmable Automation Controller line, not just the IA-series embedded computers.
 # Four more firmware images (all JFFS2/ARM, same extraction technique) independently confirmed
-# the EXACT byte-identical root hash (`gs5hdcM0NRKeI`, cracks to "root"):
+# the EXACT byte-identical root hash (`<hash>`, cracks to "root"):
 # `moxa-iopac-8500-series-8500-c-models-firmware-v1.9.hfm`,
 # `moxa-iopac-8500-series-iec-models-firmware-v1.4.hfm`,
 # `moxa-iopac-8020-series-firmware-v1.5.hfm`, and

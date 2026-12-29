@@ -533,6 +533,7 @@ INDEX_HTML = """<!doctype html>
     <button class="tab-btn" id="tab-fieldref-btn" onclick="switchTab('fieldref')">Field Reference</button>
     <button class="tab-btn" id="tab-credentials-btn" onclick="switchTab('credentials')">Credentials</button>
     <button class="tab-btn" id="tab-notauto-btn" onclick="switchTab('notauto')">Not Automatable</button>
+    <button class="tab-btn" id="tab-oos-btn" onclick="switchTab('oos')">Out of Scope</button>
   </div>
 
   <!-- ══════════════════════════ SCANNER VIEW ══════════════════════════ -->
@@ -758,7 +759,8 @@ targets:
 
     <div class="panel" id="discovery-results-panel" style="display:none;">
       <h3>Discovered devices</h3>
-      <div class="mono-note"><span class="throbber" id="discovery-throbber"></span><span id="discovery-status">&hellip;</span></div>
+      <div class="mono-note"><span class="throbber" id="discovery-throbber"></span><span id="discovery-status">&hellip;</span>
+        <button id="discovery-cancel-btn" onclick="cancelDiscovery()" style="display:none; margin-left:10px;">Cancel</button></div>
       <table id="discovery-table">
         <thead><tr><th></th><th>Identity</th><th>MAC</th><th>Vendor</th><th>Model</th><th>Method</th><th>CVEs</th><th>First seen</th><th>Last seen</th></tr></thead>
         <tbody id="discovery-tbody"></tbody>
@@ -851,6 +853,24 @@ targets:
     <div id="notauto-list" style="margin-top:14px;"><i>loading&hellip;</i></div>
   </div>
 
+  <!-- Out of Scope tab: candidate stubs for CVEs that can NEVER become a network-device check -
+       the vulnerable component is PC/engineering/design software (client-software), or the attack
+       vector is local/physical with no network path (local-only). Read-only, same posture as the
+       other reference tabs. See core/out_of_scope_list.py + lab-notes/candidate-scope-audit-2026-12-13.md. -->
+  <div class="view" id="oos-view">
+    <div class="mono-note" style="margin-bottom:14px;">
+      Reference only &mdash; published CVEs this scanner deliberately does NOT check because they
+      can't be seen or reached over the network (PC/engineering/design software, or a local/physical
+      attack vector), with the reason for each. Nothing here is a runnable check; viewing this list
+      sends nothing to any device.
+    </div>
+    <div class="search-bar">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+      <input type="text" id="oos-search" placeholder="Search by vendor, CVE, reason, or check id&hellip;" oninput="renderOutOfScopeList()">
+    </div>
+    <div id="oos-list" style="margin-top:14px;"><i>loading&hellip;</i></div>
+  </div>
+
   <footer id="check-count-footer">&hellip;</footer>
   <div class="footer-links"><a href="#credits-notice" onclick="var d=document.getElementById('credits-notice'); if(d) d.open=true;">Credits &amp; CVEs</a></div>
 
@@ -936,15 +956,19 @@ function switchTab(name) {
   document.getElementById('fieldref-view').classList.toggle('active', name === 'fieldref');
   document.getElementById('credentials-view').classList.toggle('active', name === 'credentials');
   document.getElementById('notauto-view').classList.toggle('active', name === 'notauto');
+  document.getElementById('oos-view').classList.toggle('active', name === 'oos');
   document.getElementById('tab-scanner-btn').classList.toggle('active', name === 'scanner');
   document.getElementById('tab-discovery-btn').classList.toggle('active', name === 'discovery');
   document.getElementById('tab-fieldref-btn').classList.toggle('active', name === 'fieldref');
   document.getElementById('tab-credentials-btn').classList.toggle('active', name === 'credentials');
   document.getElementById('tab-notauto-btn').classList.toggle('active', name === 'notauto');
+  document.getElementById('tab-oos-btn').classList.toggle('active', name === 'oos');
 }
 
 /* ── Status lamps ──────────────────────────────────────────────────── */
 let jobRunning = false;
+let discoveryJobId = null;        // current discovery job, for the Cancel button
+let discoveryCancellable = false; // only a run_passive capture (sniff pcap/live) is cancellable
 
 function setLamps(state) {
   const healthy = document.getElementById('lamp-healthy');
@@ -1117,6 +1141,35 @@ function renderNotAutomatableList() {
   document.getElementById('notauto-list').innerHTML = html || '<div class="empty-state">No matching entries.</div>';
 }
 
+/* ── Out of Scope (CVEs that can't become a network-device check, read-only) ── */
+let oosItems = [];
+
+async function loadOutOfScope() {
+  const res = await fetch('/api/out-of-scope');
+  oosItems = await res.json();
+  renderOutOfScopeList();
+}
+
+function renderOutOfScopeList() {
+  const q = document.getElementById('oos-search').value.toLowerCase();
+  const matches = oosItems.filter(item =>
+    !q || [item.vendor, item.protocol, item.check_id, item.cve_id, item.category_label, item.reason].join(' ').toLowerCase().includes(q)
+  );
+  const groups = {};
+  matches.forEach(item => { (groups[item.category_label] = groups[item.category_label] || []).push(item); });
+  const html = Object.keys(groups).sort().map(label => `
+    <h3 style="margin:18px 0 8px; border-bottom:1px solid var(--border); padding-bottom:4px;">${esc(label)} <span class="mono-note" style="margin:0;">(${groups[label].length})</span></h3>
+    ${groups[label].map(item => `
+      <div class="cred-card">
+        <h3>${esc(item.vendor || 'Unknown vendor')}<span class="protocol-tag">${esc(item.cve_id || item.protocol)}</span></h3>
+        <span class="check-id">${esc(item.check_id)}</span>
+        <p class="desc" style="margin:0;"><strong>Why out of scope:</strong> ${esc(item.reason)}</p>
+      </div>
+    `).join('')}
+  `).join('');
+  document.getElementById('oos-list').innerHTML = html || '<div class="empty-state">No matching entries.</div>';
+}
+
 function applyCheckFilters() {
   const activeProtocols = [...document.querySelectorAll('.proto-cb:checked')].map(cb => cb.value);
   const activeVendors = [...document.querySelectorAll('.vendor-cb:checked')].map(cb => cb.value);
@@ -1233,7 +1286,8 @@ async function pollJob(jobId) {
           html += `<p>
             <a href="/api/jobs/${jobId}/log" download>Download raw JSONL log</a> &middot;
             <a href="/api/jobs/${jobId}/report.html${ev}" download>Download HTML report</a> &middot;
-            <a href="/api/jobs/${jobId}/report.csv${ev}" download>Download CSV report</a>
+            <a href="/api/jobs/${jobId}/report.csv${ev}" download>Download CSV report</a> &middot;
+            <a href="/api/jobs/${jobId}/report.sarif${ev}" download>Download SARIF</a>
           </p>`;
         }
 
@@ -1392,6 +1446,15 @@ async function startDiscovery() {
       const fi = document.getElementById('disc-sniff-pcap-file');
       const file = fi && fi.files && fi.files[0];
       if (file) {
+        // Mirrors web/server.py _handle_pcap_upload's cap. A browser upload copies the whole file
+        // over HTTP into server memory, so a large capture is rejected here with a clear message
+        // (rather than a mid-upload connection reset) and directed to the server-path field, which
+        // streams from disk and has no cap.
+        const MAX_UPLOAD_MB = 500;
+        if (file.size > MAX_UPLOAD_MB * 1048576) {
+          showDiscErr(`That capture is ${(file.size/1048576).toFixed(0)} MB, over the ${MAX_UPLOAD_MB} MB browser-upload limit. For a file this large, leave the upload empty and enter its path on the server in the field below instead (no copy, no cap).`);
+          return;
+        }
         const se = document.getElementById('discovery-status');
         if (se) se.textContent = `Uploading ${file.name} (${(file.size/1048576).toFixed(1)} MB)…`;
         try {
@@ -1438,7 +1501,19 @@ async function startDiscovery() {
     alert('Error: ' + (data.error || res.statusText));
     return;
   }
+  // Only a run_passive capture (sniff from a pcap or a live SPAN/TAP) honors cancellation; an ARP/
+  // probe sweep or a bounded passive-listen finishes on its own, so no Cancel button for those.
+  discoveryCancellable = body.mode === 'sniff' && body.source !== 'zeek_logs';
   pollDiscoveryJob(data.job_id);
+}
+
+async function cancelDiscovery() {
+  if (!discoveryJobId) return;
+  const btn = document.getElementById('discovery-cancel-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Cancelling…'; }
+  try {
+    await fetch('/api/discover-jobs/' + discoveryJobId + '/cancel', {method: 'POST'});
+  } catch (e) { /* the poll loop reflects the terminal state regardless */ }
 }
 
 async function pollDiscoveryJob(jobId) {
@@ -1447,6 +1522,13 @@ async function pollDiscoveryJob(jobId) {
   const throbber = document.getElementById('discovery-throbber');
   panel.style.display = 'block';
   if (throbber) throbber.className = 'throbber on';
+  discoveryJobId = jobId;
+  const cancelBtn = document.getElementById('discovery-cancel-btn');
+  if (cancelBtn) {
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.style.display = discoveryCancellable ? 'inline-block' : 'none';
+  }
   while (true) {
     const res = await fetch('/api/discover-jobs/' + jobId);
     const job = await res.json();
@@ -1468,8 +1550,19 @@ async function pollDiscoveryJob(jobId) {
         ? `job ${jobId} — still working, no new activity for ${Math.round(idle)}s (long capture or stalled) — ${found} device(s) so far`
         : `job ${jobId} — capturing… ${found} device(s) so far`;
     }
-    if (job.status === 'done' || job.status === 'error') {
+    if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled') {
       if (throbber) throbber.className = 'throbber';
+      const cb = document.getElementById('discovery-cancel-btn');
+      if (cb) cb.style.display = 'none';
+      if (job.status === 'cancelled') {
+        setLamps((job.devices || []).length > 0 ? 'healthy' : 'idle');
+        lastDiscoveryDevices = job.devices || [];
+        renderDiscoveryTable(job.devices || []);
+        renderDiscoveryDetections(job.detections || null);
+        statusEl.textContent = `Cancelled — ${(job.devices || []).length} device(s) captured before stopping.`;
+        jobRunning = false;
+        return;
+      }
       if (job.status === 'done') {
         setLamps(job.devices.length > 0 ? 'healthy' : 'idle');
         lastDiscoveryDevices = job.devices;
@@ -1479,9 +1572,14 @@ async function pollDiscoveryJob(jobId) {
         statusEl.textContent = `${job.devices.length} device(s) found.`;
         const dl = document.getElementById('discovery-downloads');
         if (dl) {
+          // html/csv are the device inventory (always available with devices); SARIF is a findings
+          // format, so it only applies when CVE correlation produced findings.
+          const sarifLink = (job.findings && job.findings.length)
+            ? ` &middot; <a href="/api/discover-jobs/${jobId}/report.sarif" download>Download SARIF</a>`
+            : '';
           dl.innerHTML = job.devices.length
             ? `<a href="/api/discover-jobs/${jobId}/report.html" download>Download HTML report</a> &middot; ` +
-              `<a href="/api/discover-jobs/${jobId}/report.csv" download>Download CSV</a>`
+              `<a href="/api/discover-jobs/${jobId}/report.csv" download>Download CSV</a>` + sarifLink
             : '';
         }
       } else {
@@ -1614,7 +1712,11 @@ function copySelectedToScanner() {
   const selected = indices.map(i => lastDiscoveryDevices[i]);
   if (!selected.length) { showDiscErr('Select at least one discovered device first.'); return; }
   const lines = ['targets:'];
+  let skipped = 0;
   for (const d of selected) {
+    // A MAC-only L2 sighting (GOOSE/SV/PROFINET-DCP, etc.) has no routable IP — it can't be an active
+    // scan target, so skip it rather than emit a blank `- host:` entry.
+    if (!d.ip || !String(d.ip).trim()) { skipped++; continue; }
     if (d.method === 'sparkplug_b') {
       const extra = d.extra || {};
       const parts = [extra.group_id, extra.edge_node_id, extra.device_id].filter(Boolean);
@@ -1623,6 +1725,11 @@ function copySelectedToScanner() {
     lines.push(`  - host: ${d.ip}`);
     if (d.vendor && d.vendor !== 'unknown') lines.push(`    vendor: ${d.vendor}`);
   }
+  if (lines.length === 1) {  // only the `targets:` header — nothing routable was selected
+    showDiscErr('None of the selected devices has a routable IP (MAC-only L2 sightings cannot be scanned by host).');
+    return;
+  }
+  if (skipped) lines.splice(1, 0, `  # ${skipped} MAC-only device(s) omitted — no routable IP to scan.`);
   document.getElementById('inventory').value = lines.join('\\n') + '\\n';
   setInventoryMode('advanced'); // discovered-device hints (vendor, etc.) can't be expressed by the simple list
   switchTab('scanner');
@@ -1634,7 +1741,7 @@ function emitDiscoveryTargets() {
   const lines = ['# Pre-hinted targets from passive discovery (zero transmit). Review before any active scan.',
                  'targets:'];
   for (const d of devs) {
-    if (!d.ip) continue;
+    if (!d.ip || !String(d.ip).trim()) continue;  // MAC-only L2 sighting: no routable host to scan
     const extra = d.extra || {};
     lines.push(`  - host: ${d.ip}`);
     if (d.vendor && d.vendor !== 'unknown') lines.push(`    vendor: "${d.vendor}"`);
@@ -1654,6 +1761,7 @@ loadDiscoveryListeners();
 loadFieldRef();
 loadCredentials();
 loadNotAutomatable();
+loadOutOfScope();
 startHeartbeat();
 applyDensity(localStorage.getItem('icsscanner-density-laptop') === '1');
 </script>

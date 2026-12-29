@@ -1,0 +1,66 @@
+# ARMED 2026-12-02 from TWO live login-transaction captures against internet-exposed RobustOS units,
+# one per web generation. Both take form fields username, password, language=english, submit=LOGIN:
+#   - GoAhead gen: POST /action/weblogin -> failed admin/admin = HTTP 302, Location
+#     /auth/login.html?type=error.
+#   - nginx gen:   POST /weblogin        -> failed admin/admin = HTTP 301, Set-Cookie: auth=fail,
+#     Location /auth/?type=error (the failure markers are in HEADERS, not the body).
+# A successful login redirects (3xx) to a non-error location without those markers. The firmware's
+# own nginx config rewrites /action/weblogin -> /weblogin, which is why the two generations differ;
+# the check tries both paths. admin/admin is Robustel's documented factory default and the admin
+# account is UID 0 (root-equivalent). Promoted from candidate-robustel-robustos-admin-default-password
+# (disclosure_status public — documented default). Lab-note: lab-notes/robustel-firmware-sweep-2026-12-01.md.
+#
+# SUCCESS/FAILURE basis: both FAILURE paths are CONFIRMED on the wire (type=error in the redirect
+# Location on both gens; auth=fail cookie on nginx). failure_indicators are searched across status
+# line + headers + body and are checked BEFORE success_status, so a redirect-to-error is scored as a
+# failed attempt, not a false positive. Success = a 301/302 redirect WITHOUT those markers (the
+# complement — a confirmed admin/admin success response was not captured, since admin/admin was already
+# changed on both tested units). confidence: low reflects that inferred-success margin.
+
+check_id: http-robustel-robustos-admin-default-creds
+protocol: http
+kind: native
+module: checks.http.native.form_post_default_creds
+destructive: true
+risk_reason: ["login"]  # one plain form-login attempt per path with the documented default; no device write, no confirmed lockout
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "Robustel (GuangZhou Robustel Technologies)"
+  product: "RobustOS cellular router (R1510/R1520/R2000/R3000/R5010/R5030/R1320/M1200; EG/EV ROSP)"
+params:
+  paths:
+    - "/weblogin"          # nginx generation
+    - "/action/weblogin"   # GoAhead generation
+  https: true
+  username_field: "username"
+  password_field: "password"
+  extra_fields:
+    language: "english"
+    submit: "LOGIN"
+  credentials:
+    - ["admin", "admin"]
+  success_status: [301, 302]
+  failure_indicators:
+    - "type=error"
+    - "auth=fail"
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0812
+  analytic_story: "ICS Default Credentials"
+  narrow:
+    description: "This scanner's own form-login POST to /weblogin or /action/weblogin carrying the documented factory default password=admin on a Robustel RobustOS router (over HTTPS — these bytes are only visible on the wire if TLS is terminated/inspected at the monitoring point, not to a passive plaintext capture)"
+    patterns:
+      - context: request
+        regex: "POST /(action/)?weblogin[\\s\\S]*password=admin"
+  broad:
+    description: "Any form-login POST to /weblogin or /action/weblogin on this device — the vulnerability class (factory-default credentials on RobustOS), not the specific guessed value (over HTTPS — only visible if TLS is inspected at the monitoring point)"
+    patterns:
+      - context: request
+        regex: "POST /(action/)?weblogin HTTP/1\\.[01]"
+references:
+  - "Robustel RobustOS documented factory default admin/admin (vendor user guides); the admin account is UID 0 / root-equivalent per firmware etc/.passwd (firmware sweep 2026-12-01)"
+  - "Login wire format + failure signals confirmed from two live RobustOS units: GoAhead gen POST /action/weblogin -> 302 Location /auth/login.html?type=error; nginx gen POST /weblogin -> 301 Set-Cookie auth=fail, Location /auth/?type=error"
+  - "lab-notes/robustel-firmware-sweep-2026-12-01.md"
+description: "Robustel RobustOS cellular routers ship a documented factory default administrator login admin/admin; the admin account is UID 0 (root-equivalent), so an unchanged unit grants root-equivalent access with a published default. This check sends one form-login POST (admin/admin plus the required language/submit fields) to each of the two RobustOS login paths (/weblogin for the nginx generation, /action/weblogin for the older GoAhead generation) and treats a 301/302 redirect WITHOUT the failure markers (type=error in the Location, or a Set-Cookie auth=fail) as acceptance. No CVE — documented factory-default behavior per the vendor's user guides; operators are expected to change it on first login."

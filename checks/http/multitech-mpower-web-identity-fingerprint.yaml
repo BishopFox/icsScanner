@@ -1,0 +1,58 @@
+# MultiTech mPower web-UI identity fingerprint. Unauthenticated, read-only (single GET /),
+# FINGERPRINT_ONLY. Firmware-confirmed (lab-notes/multitech-firmware-sweep-2026-12-03.md): the mPower
+# web UI (lighttpd + Vue SPA) serves at GET / a hidden
+#   <div id="WEBSITE_VERSION" data-prod="mPower&trade; Edge Intelligence <model>"
+#        data-desc="Application Execution Platform" data-ver="<firmware version on a live unit>">
+# That div is a definitive MultiTech mPower product marker; data-prod carries the exact model
+# (e.g. "...Conduit"), data-ver the firmware version. The lighttpd Server header is blanked
+# (server.tag=""), so this body marker is the signal, not a header. No disclosure gate -- benign
+# identity, no secret.
+#
+# SCHEME: HTTPS primary (mod_openssl loaded; modern mPower serves 443). For HTTP-only / older
+# deployments, clone this check with https:false / default_port:80.
+# COVERAGE: confirmed on conduit_6.3.6 (mPower 6.3.12). The WEBSITE_VERSION div is part of the shared
+# mPower web UI, so it is expected on MTCAP / MTCAP3 / MTR3 / MTCDT3AC too (all hardened, same UI);
+# per-product data-prod strings to be captured as live devices are observed.
+check_id: http-multitech-mpower-web-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "MultiTech"
+  product: "mPower gateway (Conduit / MTCAP / MTCAP3 / MTR3 / MTCDT3AC family)"
+params:
+  path: "/"
+  body_regex: 'id="WEBSITE_VERSION"[^>]*?data-prod="mPower'
+  success_status: 200
+  https: true
+  default_port: 443
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0846
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP GET / response carrying the MultiTech mPower web-UI marker -- a WEBSITE_VERSION div with data-prod=\"mPower...\". Identifies the device as a MultiTech mPower gateway (Conduit/MTCAP/MTR3 family); data-prod gives the model, data-ver the firmware version."
+    patterns:
+      - context: response
+        regex: 'id="WEBSITE_VERSION"[^>]*data-prod="mPower'
+  broad:
+    description: "Any HTTP response containing the mPower web-UI WEBSITE_VERSION marker -- MultiTech mPower device-identification class."
+    patterns:
+      - context: response
+        regex: "WEBSITE_VERSION"
+references:
+  - "Firmware-confirmed: conduit_6.3.6_upgrade-signed.zip (mPower 6.3.12) -- /var/www/index.html WEBSITE_VERSION div read directly. Sweep: lab-notes/multitech-firmware-sweep-2026-12-03.md"
+  - "favicon corroboration: /static/images/favicon.ico md5 013098a12014ef5cb648893ddad6d773 (1453 bytes)"
+description: >
+  Unauthenticated identity fingerprint for MultiTech mPower gateways (Conduit, MTCAP/MTCAP3, MTR3,
+  MTCDT3AC and the wider mPower line). A single read-only GET / returns the mPower web UI index page,
+  which embeds a hidden div id="WEBSITE_VERSION" with data-prod="mPower... <model>" and
+  data-ver="<firmware>". Matching that marker identifies the device as MultiTech mPower
+  (FINGERPRINT_ONLY) and exposes the model (data-prod) and firmware version (data-ver) for inventory
+  and version-gated CVE correlation. Firmware-confirmed on Conduit mPower 6.3.x; benign, no
+  authentication, no disclosure gate. HTTPS/443 primary; clone https:false/80 for HTTP-only deployments.

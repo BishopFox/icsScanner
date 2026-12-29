@@ -146,6 +146,11 @@ examples:
              "directory. Overrides the policy's report_csv: if passed.",
     )
     parser.add_argument(
+        "--report-sarif", action="store_true", default=False,
+        help="Write a SARIF 2.1.0 report (one result per finding) alongside the JSONL log, for "
+             "SIEM / code-scanning ingestion. Overrides the policy's report_sarif: if passed.",
+    )
+    parser.add_argument(
         "--include-evidence", action="store_true", default=False,
         help="Include raw evidence bytes (hex) in generated HTML/CSV reports. No effect "
              "without --report-html/--report-csv. Excluded by default — reports are shared "
@@ -271,6 +276,7 @@ examples:
         p.add_argument("--csv", action="store_true", help="Write a discovery CSV (one row per device).")
         p.add_argument("--svg", action="store_true", help="Write a device-map SVG (not an inferred topology).")
         p.add_argument("--json", action="store_true", help="Write a machine-ingestible inventory JSON (SIEM/CMDB).")
+        p.add_argument("--sarif", action="store_true", help="Write a SARIF 2.1.0 findings report (SIEM / code-scanning).")
 
     return parser
 
@@ -314,7 +320,7 @@ def run_discover(args: argparse.Namespace) -> int:
             print(f"[discovery] Active ARP scan of {args.cidr} (interface: {args.iface or 'auto-detect'})...")
             devices = arp_scan(cidr=args.cidr, iface=args.iface, timeout=args.timeout, force=args.force)
     elif args.discover_mode == "sniff":
-        from core.passive import run_passive, correlate_cves
+        from core.passive import run_passive, correlate_cves, annotate_bootp_enip_cooccurrence
         native_dets: list = []
         matchers = None
         if getattr(args, "detections", False):
@@ -338,6 +344,7 @@ def run_discover(args: argparse.Namespace) -> int:
             devices = run_passive(iface=args.span, window=args.window,
                                   matchers=matchers, detections_out=native_dets)
         findings = correlate_cves(devices) if args.cve else []
+        findings += annotate_bootp_enip_cooccurrence(devices)   # asset-class tag, zero-packet, --cve-independent
         if getattr(args, "push_malcolm", None) and findings:
             _push_findings_to_malcolm(args.push_malcolm, findings,
                                       getattr(args, "malcolm_token", None), getattr(args, "malcolm_insecure", False))
@@ -459,7 +466,7 @@ def run_discover(args: argparse.Namespace) -> int:
         )
         log_path = logger.log_path
 
-    if args.html or args.csv or args.svg or args.json:
+    if args.html or args.csv or args.svg or args.json or args.sarif:
         from core.reporter import ScanReporter
 
         reporter = ScanReporter(args.output)
@@ -476,6 +483,8 @@ def run_discover(args: argparse.Namespace) -> int:
             print(f"[report] Findings HTML: {reporter.to_html(log_path=log_path)}")
         if findings and args.csv:
             print(f"[report] Findings CSV: {reporter.to_csv(log_path=log_path)}")
+        if findings and args.sarif:
+            print(f"[report] Findings SARIF: {reporter.to_sarif(log_path=log_path)}")
 
     return 0
 
@@ -535,6 +544,8 @@ def resolve_policy(args: argparse.Namespace) -> ScanPolicy:
         policy.report_html = True
     if args.report_csv:
         policy.report_csv = True
+    if args.report_sarif:
+        policy.report_sarif = True
     if args.include_evidence:
         policy.include_evidence = True
 
@@ -639,6 +650,9 @@ def main() -> int:
     if policy.report_csv:
         csv_path = reporter.to_csv(log_path=logger.log_path, include_evidence=policy.include_evidence)
         print(f"[report] CSV report: {csv_path}")
+    if policy.report_sarif:
+        sarif_path = reporter.to_sarif(log_path=logger.log_path, include_evidence=policy.include_evidence)
+        print(f"[report] SARIF report: {sarif_path}")
     return 0
 
 

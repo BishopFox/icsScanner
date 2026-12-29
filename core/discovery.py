@@ -569,6 +569,7 @@ _PROBE_SCAN_PORTS = {
     "fox_identity": 1911, "fox_tls_identity": 4911, "pcworx_identity": 1962, "iec61850_mms_identity": 102,
     "proconos_identity": 20547, "saia_sbus_identity": 5050, "c37118_identity": 4712,
     "hartip_identity": 5094, "crimson_identity": 789, "beckhoff_ads_identity": 48898,
+    "sixnet_bluetree_identity": 23, "sixnet_gateway_identity": 80,
     "ge_srtp_identity": 18245, "coap_identity": 5683, "amqp_identity": 5672,
     "ntcip_identity": 161, "lxi_vxi11_identity": 111, "lxi_http_identity": 80, "hsms_identity": 5000,
     "vtscada_http_identity": 80, "optommp_identity": 2001, "opto22_ftp_identity": 21, "atg_tls350_identity": 10001,
@@ -725,7 +726,7 @@ def factorytalk_rna_scan(
     thread pool (same shape as mqtt_active_scan(); see the module-level comment above for why a TCP
     handshake needs real concurrency rather than micom_courier_scan()'s UDP fire-and-collect).
     Records any host the probe resolves to RNA (confidence != "none" — high = session assigned,
-    medium = valid envelope but no session). Identity only: a hit is "RNA reachable", never a
+    low = valid envelope but no session). Identity only: a hit is "RNA reachable", never a
     vulnerability verdict — judging CVE-2020-5801/5802 is out of scope for a discovery sweep.
 
     Same /20-host safety cap as arp_scan()/mqtt_active_scan() (`force=True` to override) — this is an

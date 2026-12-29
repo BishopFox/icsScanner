@@ -11,6 +11,7 @@ negotiated-version/message type. The X.509 certificate parse (subject CN / SAN /
 is the documented next increment.
 """
 import re
+import warnings
 from typing import Optional
 
 _TLS_HANDSHAKE = 0x16
@@ -70,23 +71,28 @@ def _parse_first_cert(body: bytes) -> Optional[dict]:
     except Exception:                                        # noqa: BLE001 - any parse/import failure -> skip
         return None
     out: dict = {}
-    try:
-        cn = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-        if cn:
-            out["tls_cert_subject_cn"] = cn[0].value
-    except Exception:                                        # noqa: BLE001
-        pass
     names: list = []
-    try:
-        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
-        for n in san:
-            v = getattr(n, "value", None)
-            if v is not None:
-                names.append(str(v))
-        if names:
-            out["tls_cert_san"] = names
-    except Exception:                                        # noqa: BLE001 - no SAN extension, etc.
-        pass
+    # Certs in the wild can carry non-conformant attributes (e.g. an over-length CN); `cryptography`
+    # decodes them lazily and emits a UserWarning on access rather than raising, so the try/except below
+    # never sees it. Silence warnings across the attribute reads so one malformed cert can't spam stderr.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            cn = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+            if cn:
+                out["tls_cert_subject_cn"] = cn[0].value
+        except Exception:                                    # noqa: BLE001
+            pass
+        try:
+            san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            for n in san:
+                v = getattr(n, "value", None)
+                if v is not None:
+                    names.append(str(v))
+            if names:
+                out["tls_cert_san"] = names
+        except Exception:                                    # noqa: BLE001 - no SAN extension, etc.
+            pass
     for s in names + [out.get("tls_cert_subject_cn", "")]:   # BACnet/SC Device_UUID = a UUID in the cert
         m = _UUID_RE.search(s or "")
         if m:

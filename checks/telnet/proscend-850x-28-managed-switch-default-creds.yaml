@@ -35,6 +35,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's own Telnet login attempts using the two factory-default credential pairs documented across Proscend's own 850X-28/850X-28P manuals (admin:admin, root:2wsx#EDC)"
+    match: any
     patterns:
       - context: request
         bytes: "admin\\r\\nadmin\\r\\n"

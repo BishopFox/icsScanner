@@ -74,6 +74,17 @@ class LinkResolver:
                 self._by_id = {}
         return self._by_id
 
+    def technique_for(self, check_id: Optional[str]) -> Optional[str]:
+        """The check's ATT&CK-for-ICS technique id, stored as detection_hints.mitre_attack_id. Returns
+        the id string (e.g. 'T0855') or None. Fail-safe: a missing check or hint yields None."""
+        meta = self._load().get(check_id) if check_id else None
+        hints = getattr(meta, "detection_hints", None) if meta else None
+        if isinstance(hints, dict):
+            tid = hints.get("mitre_attack_id")
+            if isinstance(tid, str) and tid.strip():
+                return tid.strip()
+        return None
+
     def for_finding(self, check_id: Optional[str], cve_id: Optional[str] = None) -> list:
         """Links for a finding: the check's metadata (references/advisory_url/links) plus an NVD link
         from cve_id (the finding's own cve_id wins; else the check's)."""

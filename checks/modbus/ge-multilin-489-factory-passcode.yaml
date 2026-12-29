@@ -39,6 +39,7 @@ detection_hints:
   analytic_story: "ICS Default Credentials"
   narrow:
     description: "This scanner's own write of the factory-default passcode '0' to the Communications Port Passcode register (0088h, FC06), followed by its read of the Communications Setpoint Access status register (0203h, FC03) — both raw Modbus RTU-over-TCP frames (slave address 1, the default params.slave_address; CRC-16 included per the module's own _crc16(), verified by executing _write_passcode_pdu(1)/_read_access_status_pdu(1) directly rather than hand-computing the CRC)"
+    match: all
     patterns:
       - context: request
         bytes: "\\x01\\x06\\x00\\x88\\x00\\x00\\x09\\xe0"

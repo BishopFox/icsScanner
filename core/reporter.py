@@ -166,7 +166,8 @@ class ScanReporter:
         findings = []
         for r in confirmed + fp_only:
             band, score = self._severity_band(r.get("severity"))
-            intel = _exploit_enrich(r.get("cve_id"), band)
+            intel = _exploit_enrich(r.get("cve_id"), band,
+                                    status=r.get("status"), confidence=r.get("confidence"))
             findings.append({
                 "kev": intel["kev"],
                 "kev_ransomware": intel["kev_ransomware"],
@@ -174,6 +175,14 @@ class ScanReporter:
                 "epss_pct": intel["epss_pct"],
                 "priority_label": intel["priority_label"],
                 "_priority_key": intel["priority_key"],
+                "exposure": intel["exposure"],
+                # ATT&CK-for-ICS technique id (detection_hints.mitre_attack_id), resolved from the
+                # registry by check_id; falls back to the log record if a check left the registry.
+                "mitre_attack_id": (_link_resolver().technique_for(r.get("check_id"))
+                                    or r.get("mitre_attack_id")),
+                # Public threat-intel context from an offline STIX bundle (None unless one is
+                # configured); the compact tag is already folded into priority_label.
+                "threat_intel": intel.get("threat_intel"),
                 "check_id": r.get("check_id"),
                 "target": r.get("target"),
                 "protocol": r.get("protocol"),
@@ -245,14 +254,15 @@ class ScanReporter:
             print("\n  Confirmed findings (triage):")
             print(
                 f"  {'Check ID':<28} {'CVE/CAN':<24} {'Confidence':<10} "
-                f"{'Protocol':<10} Description"
+                f"{'Protocol':<10} {'ATT&CK':<8} Description"
             )
-            print("  " + "-" * 100)
+            print("  " + "-" * 108)
             for f in confirmed_findings:
                 cve = f["cve_id"] or f["can_id"] or "n/a"
                 print(
                     f"  {f['check_id']:<28} {cve:<24} {f['confidence'] or '?':<10} "
-                    f"{f['protocol'] or '?':<10} {(f['description'] or '?')[:50]}"
+                    f"{f['protocol'] or '?':<10} {(f.get('mitre_attack_id') or '-'):<8} "
+                    f"{(f['description'] or '?')[:42]}"
                 )
 
         if summary["by_confidence"]:
@@ -302,7 +312,7 @@ class ScanReporter:
         fields = [
             "check_id", "target", "protocol", "status", "confidence",
             "cve_id", "nvd_url", "kev", "kev_ransomware", "epss", "priority_label",
-            "can_id", "severity_raw", "severity_band",
+            "mitre_attack_id", "can_id", "severity_raw", "severity_band",
             "references", "links", "destructive", "description", "duration_ms",
         ]
         if include_evidence:
@@ -322,6 +332,97 @@ class ScanReporter:
                     row.pop("evidence_hex", None)
                 writer.writerow(row)
 
+        return out
+
+    def to_sarif(
+        self,
+        log_path: Optional[Path] = None,
+        output_path: Optional[Path] = None,
+        include_evidence: bool = False,
+    ) -> Path:
+        """SARIF 2.1.0 (OASIS) export for SIEM / code-scanning ingestion. One SARIF `result` per
+        finding (confirmed + fingerprint-only, the same set to_html/to_csv use), one `rule` per
+        distinct check_id. A network finding has no source-file location, so each result's location
+        is a logicalLocation naming the target host; the CVE / KEV / EPSS / exposure / ATT&CK context
+        rides in the result and rule property bags. Raises ValueError if no log/records found."""
+        summary = self.build_summary(log_path)
+        if summary is None:
+            raise ValueError(f"no check records found for {log_path or self._latest_log()}")
+
+        try:
+            from icsscanner import VERSION as _ver
+        except Exception:   # noqa: BLE001 - version is cosmetic metadata, never block the export
+            _ver = "0"
+
+        path = summary["log_path"]
+        out = output_path or path.with_suffix(".sarif")
+
+        # SARIF result level from the CVSS band; status/confidence ride in properties, not the level.
+        _level = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}
+
+        rules: list[dict] = []
+        rule_index: dict[str, int] = {}
+        results: list[dict] = []
+        for f in summary["findings"]:
+            cid = f.get("check_id") or "unknown"
+            if cid not in rule_index:
+                rule_index[cid] = len(rules)
+                rule = {
+                    "id": cid,
+                    "name": cid,
+                    "shortDescription": {"text": (f.get("description") or cid)[:120]},
+                    "properties": {"tags": ["ics", "ot"]},
+                }
+                help_uri = (next((l["url"] for l in (f.get("links") or []) if l.get("url")), None)
+                            or (f"https://nvd.nist.gov/vuln/detail/{f['cve_id']}"
+                                if f.get("cve_id") else None))
+                if help_uri:
+                    rule["helpUri"] = help_uri
+                if f.get("mitre_attack_id"):
+                    rule["properties"]["tags"].append(f"attack/{str(f['mitre_attack_id']).lower()}")
+                    rule["properties"]["mitre_attack_id"] = f["mitre_attack_id"]
+                rules.append(rule)
+
+            props = {
+                "status": f.get("status"), "confidence": f.get("confidence"),
+                "protocol": f.get("protocol"), "cve_id": f.get("cve_id"),
+                "kev": f.get("kev"), "epss": f.get("epss"),
+                "priority_label": f.get("priority_label"), "exposure": f.get("exposure"),
+                "mitre_attack_id": f.get("mitre_attack_id"),
+                "severity_band": f.get("severity_band"), "severity_score": f.get("severity_score"),
+            }
+            if f.get("threat_intel"):
+                props["threat_intel"] = f["threat_intel"]
+            if include_evidence and f.get("evidence_hex"):
+                props["evidence_hex"] = f["evidence_hex"]
+            props = {k: v for k, v in props.items() if v is not None}
+
+            result = {
+                "ruleId": cid, "ruleIndex": rule_index[cid],
+                "level": _level.get((f.get("severity_band") or "").lower(), "note"),
+                "message": {"text": f.get("description") or cid},
+                "properties": props,
+            }
+            if f.get("target"):
+                result["locations"] = [{
+                    "logicalLocations": [{"fullyQualifiedName": f["target"], "kind": "resource"}],
+                }]
+            results.append(result)
+
+        doc = {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {"driver": {
+                    "name": "icsScanner",
+                    "informationUri": "https://github.com/BishopFox/icsscanner",
+                    "version": _ver,
+                    "rules": rules,
+                }},
+                "results": results,
+            }],
+        }
+        out.write_text(json.dumps(doc, indent=2, default=str) + "\n", encoding="utf-8")
         return out
 
     # ── Discovery (core/discovery.py) — a separate aggregation path, not merged into
@@ -549,7 +650,8 @@ def _render_html(summary: dict, include_evidence: bool) -> str:
             f'<tr><td class="{status_class}">{esc(f["status"])}</td>'
             f"<td>{esc(f['check_id'])} {destructive_badge}</td>"
             f"<td>{cve_cell}</td><td>{esc(f['severity_band'])}{score_suffix}</td>"
-            f"<td>{esc(f['confidence'])}</td><td>{esc(f['protocol'])}</td><td>{esc(f['target'])}</td>"
+            f"<td>{esc(f['confidence'])}</td><td>{esc(f['protocol'])}</td>"
+            f"<td>{esc(f.get('mitre_attack_id') or '—')}</td><td>{esc(f['target'])}</td>"
             f"<td>{esc(f['description'])}</td><td>{refs_cell}</td>{evidence_cell}</tr>"
         )
     evidence_header = "<th>Evidence (hex, truncated)</th>" if include_evidence else ""
@@ -609,7 +711,7 @@ def _render_html(summary: dict, include_evidence: bool) -> str:
     <h3>Findings (confirmed + fingerprint-only)</h3>
     <table>
       <tr><th>Status</th><th>Check</th><th>CVE/CAN</th><th>Severity</th><th>Confidence</th>
-        <th>Protocol</th><th>Target</th><th>Description</th><th>References</th>{evidence_header}</tr>
+        <th>Protocol</th><th>ATT&amp;CK</th><th>Target</th><th>Description</th><th>References</th>{evidence_header}</tr>
       {findings_rows}
     </table>
   </div>
