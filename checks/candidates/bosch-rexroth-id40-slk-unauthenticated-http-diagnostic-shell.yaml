@@ -1,5 +1,13 @@
 # BUILT AS A SAFETY-CRITICAL TOOL 2026-09-14 (user: "build id40/slk using the pre-established
 # BLOCKER TAG (2026-09-22 triage pass): live-hardware-gap -- This project's read-only-first rule means the only safe confirmation primitive needs verification against a live device before it can be shipped.
+#
+# IDENTITY FINGERPRINT BUILT 2026-12-23: the three official packages (ID40_slk-{can,ibs,pdp}) were
+# re-decoded and the embedded HTTP server's benign home page confirmed to serve a byte-identical
+# title "ID 40/SLK Homepage" (plus an "ID40/SLK HTTP Server Port 80" error-page stamp) with no HTTP
+# auth. That is now an armed, non-destructive FINGERPRINT_ONLY identity check --
+# checks/http/bosch-rexroth-id40-slk-web-identity-fingerprint.yaml (GET / only, never the
+# consequential endpoints). This candidate stays the research record for the unauth-control gap; the
+# live-hardware blocker above still applies to any ACTIVE check of /shellcmd, /xid/set, /xid/bal-mem.
 # safety tier") — NOT a checks/ entry, per this project's own tiering rules: no captured live-
 # device response body exists to build a machine-parseable success marker for an automated
 # CheckStatus, and the underlying endpoints (/xid/set register-write, /xid/bal-mem memory-dump,
@@ -89,6 +97,32 @@ disclosure_status: public
 confidence: high
 fingerprint_precondition:
   vendor: "Bosch Rexroth"
+# detection_hints added 2026-12-23: detection-only. The active probe is deliberately a
+# safety-critical standalone tool (above) because the consequential endpoints can't fire
+# unsupervised on a first-contact protocol -- but a detection rule for an attacker hitting them is
+# pure defensive value. Endpoints are confirmed verbatim from the firmware's own baked-in HTML
+# (/shellcmd, /xid/set, /xid/bal-mem); none of these is a benign page load -- a register write,
+# memory dump, or shell command to an unauthenticated fieldbus module is exploitation.
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0855  # Unauthorized Command Message
+  analytic_story: "ICS Unauthorized Command Execution"
+  narrow:
+    description: "An unauthenticated consequential request to an ID40/SLK HTTP server: a register write (/xid/set), raw memory dump (/xid/bal-mem), or free-text shell command (/shellcmd?scmd=), each confirmed from the firmware's baked-in HTML forms"
+    match: any
+    patterns:
+      - context: request
+        regex: "GET /xid/set\\?"
+      - context: request
+        regex: "GET /xid/bal-mem\\?"
+      - context: request
+        regex: "GET /shellcmd\\?scmd="
+  broad:
+    description: "Any request to an ID40/SLK module's /xid/ or /shellcmd endpoints -- the vulnerability class (an unauthenticated embedded diagnostic/control HTTP server), not one specific primitive"
+    patterns:
+      - context: request
+        regex: "GET /(xid/|shellcmd)"
 references:
   - "Bosch Rexroth's own official firmware download packages (user-supplied): ID40_slk-can-V4.0.zip, ID40_slk-ibs-V4.0.zip, id40_slk-pdp-v4.1.10.34.zip — decoded .uze (uuencoded gzip'd PowerPC ELF) app.elf binaries, string-extracted"
 description: >

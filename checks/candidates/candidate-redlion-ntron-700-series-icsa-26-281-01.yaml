@@ -1,0 +1,56 @@
+# Candidate stub — ICSA build-queue sweep 2026-12-23 (scripts/csaf_coverage_gap.py). NOT executable
+# (no `kind`). Red Lion Controls N-Tron 700 Series managed industrial Ethernet switch, CISA
+# ICSA-26-281-01 (Update A, last revised 2026-10-15), reported by Idaho National Laboratory.
+#
+# WHY A CANDIDATE, NOT ARMED: no served identity marker is in hand. The advisory gives no HTTP title/
+# server string, no SNMP sysDescr/sysObjectID, and no port for an N-Tron 700 fingerprint, and the local
+# ingest holds only the N-Tron Series 300 manual (see the sibling candidate
+# redlion-ntron-300-500-series-switch-admin-admin-serial-cli-default), not 700-series firmware. So the
+# FINGERPRINT_ONLY bar (a firmware- or doc-confirmed served marker) is unmet. Several findings are also
+# state-changing actions (unauth SNMP admin writes, SNMP/TFTP firmware push, a URL that reboots the
+# switch) which, even once a marker exists, stay human-invoked standalone scripts, never auto-armed.
+#
+# THE FINDING (7 CVEs, all <= Firmware 3.11.0 / Bootloader 2.0.6.1; fixed in 3.11.1):
+#   CVE-2026-33367  CWE-306 missing auth: SNMP performs admin actions (read config, modify accounts,
+#                   firmware/bootloader up/downgrade) with NO authentication. AV:N. (network, unauth)
+#   CVE-2026-29797  CWE-494 download w/o integrity check: unauth firmware/bootloader update via
+#                   SNMP/TFTP; anyone can scan for N-Tron devices and push/pull firmware. AV:N.
+#   CVE-2026-39460  CWE-522: creds (incl. defaults) stored plaintext in config; TFTP transfer can be
+#                   initiated via SNMP with no auth. AV:N.
+#   CVE-2026-28745  CWE-257: creds stored in config under weak encryption. AV:N. (CVSS4 9.3)
+#   CVE-2026-39453  CWE-617 reachable assertion: navigating to a specific (unstated) web-server URL
+#                   reboots the switch; scriptable into a constant-reboot DoS. AV:N. STATE-CHANGING.
+#   CVE-2026-32645  CWE-798 hard-coded default factory admin creds that persist. AV:L.
+#   CVE-2026-33272  CWE-288 physical-access boot-to-factory w/ default admin creds. AV:P.
+# TO RE-ARM: obtain a 700-series served marker (web UI title/server banner, or an SNMP sysObjectID /
+# sysDescr for the N-Tron 700) from firmware or a lab unit; then a read-only identity fingerprint is
+# buildable. The default-cred / unauth-SNMP exploitation paths stay standalone, not armed.
+
+check_id: candidate-redlion-ntron-700-series-icsa-26-281-01
+protocol: snmp
+cve_id: CVE-2026-33367
+severity: "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N (8.1 HIGH) — CVE-2026-33367 per CISA ICSA-26-281-01; representative of 7 CVEs, see description. Scores copied from the advisory, never re-scored."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "Red Lion Controls"
+  product: "N-Tron 700 Series managed industrial Ethernet switch"
+  version:
+    fixed: "3.11.1"   # Firmware <= 3.11.0 / Bootloader <= 2.0.6.1 affected (ICSA-26-281-01).
+description: >
+  Red Lion Controls N-Tron 700 Series managed switch, CISA ICSA-26-281-01: seven vulnerabilities,
+  including unauthenticated SNMP administrative control (CVE-2026-33367), unauthenticated firmware
+  push/pull via SNMP/TFTP (CVE-2026-29797), plaintext/weakly-encrypted stored credentials
+  (CVE-2026-39460, CVE-2026-28745), hard-coded default factory admin credentials (CVE-2026-32645),
+  a web-server URL that reboots the switch (CVE-2026-39453), and a physical-access factory-reset
+  default-credential path (CVE-2026-33272). Affected <= Firmware 3.11.0 / Bootloader 2.0.6.1; fixed
+  3.11.1. Candidate only — no 700-series served identity marker confirmed yet (ingest has the N-Tron
+  300 manual, not 700 firmware), and the exploit paths are state-changing (kept out of any auto-armed
+  check by project convention).
+advisory_url: "https://www.cisa.gov/news-events/ics-advisories/icsa-26-281-01"
+references:
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-281-01"
+- "https://www.hms-networks.com/cybersecurity"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-33367"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-29797"

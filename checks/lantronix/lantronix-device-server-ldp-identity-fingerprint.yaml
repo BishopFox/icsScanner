@@ -1,0 +1,62 @@
+# Lantronix device-server identity fingerprint via LDP ("77FEh"), UDP 30718. Unauthenticated,
+# read-only, FINGERPRINT_ONLY. Built 2026-12-24 (ICSA build-queue sweep) to stand up Lantronix
+# coverage: three 2026 CISA advisories recur against this vendor's device servers (ICSA-26-069-02,
+# ICSA-26-272-01, ICSA-26-351-05), tracked as candidate records; none of their CVEs is armable (all
+# post-auth or exploit-requiring/state-changing), but the vendor had no identity probe at all. This
+# fills that gap: it identifies a Lantronix device server on the network for inventory + CVE
+# correlation, without testing any vulnerability.
+#
+# VENDOR-CONFIRMED RESPONDER: Lantronix's own user guides (EDS3000 PMD-00010, EDS5000 PMD-00226) list
+# UDP 30718 (0x77FE) as the LDP "query port" that answers DeviceInstaller / Lantronix Provisioning
+# Manager auto-discovery — so EDS3000/EDS5000 (and the wider XPort/UDS/G520/X300 line) serve this
+# responder by vendor documentation, not inference.
+#
+# WIRE FORMAT SOURCED, NOT RECALLED: see core/fingerprint.py probe_lantronix_identity() and
+# checks/lantronix/native/lantronix_ldp_identity.py for the full note. The query/response format is
+# kost's public lantronix77feh.lua NSE library (nmap-dev 2014; github.com/kost/lantronix-witchcraft),
+# fetched and read this pass. The probe sends ONLY the INF query (0x000000F6 -> 0x000000F7 reply:
+# device type + MAC); it deliberately never sends the SETUP/0xF8 query (which returns the device's
+# stored "simple password") and no set/reset command. Read-only identity, benign.
+#
+# A CONFIRMED result = a well-formed 0x000000F7 LDP reply (>=30 bytes) to the INF query, which is a
+# Lantronix LDP responder since 77FEh is Lantronix-proprietary. confidence=high: the proprietary
+# protocol match is unambiguous (the same exact-structured-reply bar the Cisco Smart Install identity
+# probe uses). No CVE -- asset identification, not a vulnerability.
+check_id: lantronix-device-server-ldp-identity-fingerprint
+protocol: lantronix
+kind: native
+module: checks.lantronix.native.lantronix_ldp_identity
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  protocol_probe: lantronix_identity
+detection_hints:
+  transport: udp
+  app_protocol: lantronix_ldp
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "This scanner's Lantronix LDP INF query -- the 4-byte 0x000000F6 request sent to UDP/30718 (the documented Lantronix discovery 'query port'). The response (header 0x000000F7, device type + MAC) identifies the device as a Lantronix device server (EDS/G520/X300/XPort family)."
+    patterns:
+      - context: request
+        regex: "^\\x00\\x00\\x00\\xf6$"
+  broad:
+    description: "Any Lantronix LDP 77FEh query reaching UDP/30718 (query codes 0xF4/0xF6/0xF8) -- Lantronix device-server discovery/identification traffic. The INF (0xF6) and RCR (0xF4) queries are read-only identity; the SETUP (0xF8) query additionally returns the device's simple password, so 0xF8 from an untrusted source is worth distinguishing."
+    patterns:
+      - context: request
+        regex: "\\x00\\x00\\x00[\\xf4\\xf6\\xf8]"
+references:
+  - "Wire format: lantronix77feh.lua (Vlatko Kosturjak), nmap-dev 2014-06-16 'Lantronix 77FEh library and sample script'; https://github.com/kost/lantronix-witchcraft"
+  - "Responder vendor-confirmed: Lantronix EDS3000 Device Server User Guide (PMD-00010) and EDS5000 Series Device Server User Guide (PMD-00226) list UDP 30718 (0x77FE) as the LDP query port."
+  - "https://www.cisa.gov/news-events/ics-advisories/icsa-26-069-02"
+description: >
+  Unauthenticated identity fingerprint for Lantronix serial device servers (EDS3000PS, EDS5000, G520,
+  X300, and the wider XPort/UDS line that speaks LDP). A single read-only UDP query -- the Lantronix
+  Discovery Protocol INF request (0x000000F6) to port 30718, the query port Lantronix's own user
+  guides document for DeviceInstaller / Provisioning Manager auto-discovery -- returns a 0x000000F7
+  reply carrying the device type and MAC. Matching it identifies the device as a Lantronix device
+  server (FINGERPRINT_ONLY) for inventory and CVE correlation with the 2026 Lantronix advisories
+  (ICSA-26-069-02 / -272-01 / -351-05, tracked as candidate records). Benign: only the INF query is
+  sent; the SETUP/0xF8 query (which returns the device's stored password) and all set/reset commands
+  are never sent, and no credential is submitted. No CVE -- asset identification, not a vulnerability.

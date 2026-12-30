@@ -39,6 +39,7 @@ from typing import Optional, Union
 from urllib.parse import urlencode
 
 from core.check import CheckMetadata, Confidence, DisclosureStatus
+from core.field_scope import is_field_device
 from core.registry import metadata_to_yaml_dict
 
 import yaml
@@ -146,11 +147,17 @@ def _references(item: ET.Element) -> list[str]:
 
 
 def parse_jvn_overview_xml(
-    xml_bytes: Union[str, bytes], cwe_allowlist: Optional[set] = _DEFAULT_CWE_ALLOWLIST
+    xml_bytes: Union[str, bytes],
+    cwe_allowlist: Optional[set] = _DEFAULT_CWE_ALLOWLIST,
+    apply_field_filter: bool = True,
 ) -> list[CheckMetadata]:
     """Parse one getVulnOverviewList response (a page of <item>s) into candidate CheckMetadata
     stubs. cwe_allowlist=None or an empty set disables CWE filtering entirely (includes every
-    item regardless of CWE, or lack of one)."""
+    item regardless of CWE, or lack of one). apply_field_filter=False disables the shared
+    field-device scope filter (core/field_scope.py), which otherwise drops client-software products
+    so the candidate queue stays field-device-focused — matched to the EU feed's scope by the same
+    module. (JVN product names are often Japanese, which the filter keeps, so it mainly trims the
+    English-named engineering/management software.)"""
     root = ET.fromstring(xml_bytes)
     candidates = []
     for item in root.findall("rss:item", _NS):
@@ -167,6 +174,8 @@ def parse_jvn_overview_xml(
         title_el = item.find("rss:title", _NS)
         title = title_el.text.strip() if title_el is not None and title_el.text else ""
         vendor, product = _vendor_product(item)
+        if apply_field_filter and not is_field_device(product):
+            continue  # client-software product — left as an index record, not a candidate
         cve = _cve_id(item)
         cwe_note = f" [{', '.join(cwe_ids)}]" if cwe_ids else ""
         precond = {"vendor": vendor, "product": product}
@@ -240,8 +249,9 @@ def save_state(state: dict, state_path: Union[str, Path]) -> None:
 
 def ingest(
     vendor_ids: Optional[dict] = None,
-    cwe_allowlist: Optional[set] = _DEFAULT_CWE_ALLOWLIST,
+    cwe_allowlist: Optional[set] = None,
     max_count_item: int = 50,
+    apply_field_filter: bool = True,
     force: bool = False,
     state_path: Union[str, Path] = "lab-notes/jvn-sync-state.json",
     out_dir: Union[str, Path] = "checks/candidates",
@@ -250,6 +260,11 @@ def ingest(
     planned ingest() shape. vendor_ids defaults to the curated _ICS_VENDOR_IDS allowlist; pass a
     subset for a smaller batch (matches the default-creds sweep's own phased pacing — e.g. 2
     vendors this session, more later), or a wider dict once more vendor vids get verified.
+
+    cwe_allowlist defaults to None here (CWE filter OFF) so JP scope matches the EU feed's scope
+    (user decision 2026-12-24): the field-device filter (core/field_scope.py) is the primary gate,
+    not a narrow CWE list. Pass _DEFAULT_CWE_ALLOWLIST to restore the old credential/auth-only
+    behavior. The parse function's own default stays the tight allowlist for test stability.
 
     State-file dedup: an advisory id already marked processed is skipped on a later call unless
     force=True, regardless of whether its candidate file still exists on disk — a human may have
@@ -262,8 +277,15 @@ def ingest(
 
     all_candidates = []
     for vendor_name, vid in vendor_ids.items():
-        xml_bytes = fetch_vuln_overview_xml(vendor_id=vid, max_count_item=max_count_item)
-        candidates = parse_jvn_overview_xml(xml_bytes, cwe_allowlist=cwe_allowlist)
+        try:
+            xml_bytes = fetch_vuln_overview_xml(vendor_id=vid, max_count_item=max_count_item)
+        except OSError as e:
+            # MyJVN returns intermittent HTTP 503s under load; a transient per-vendor fetch failure
+            # must not abort the whole refresh (other vendors + saved state). Skip and continue.
+            print(f"jvn_feed: skipping {vendor_name} (vid={vid}) — fetch failed: {e}")
+            continue
+        candidates = parse_jvn_overview_xml(
+            xml_bytes, cwe_allowlist=cwe_allowlist, apply_field_filter=apply_field_filter)
         for meta in candidates:
             identifier = meta.check_id[len("candidate-"):]
             if not force and identifier in processed:

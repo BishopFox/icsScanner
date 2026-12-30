@@ -1,0 +1,62 @@
+# Candidate stub — ICSA build-queue sweep 2026-12-24 (scripts/csaf_coverage_gap.py). NOT executable
+# (no `kind`). Lantronix EDS3000PS / EDS5000 / G520 / X300 / E210 / E220 device servers, CISA
+# ICSA-26-069-02 "Lantronix EDS3000PS and EDS5000" (Update B, last revised 2026-10-08; initial
+# 2026-03-10).
+#
+# WHY A CANDIDATE, NOT ARMED: these are all exploit-requiring or post-authentication findings, not a
+# served marker. The new Lantronix LDP identity probe (checks/lantronix/, protocol_probe
+# lantronix_identity) can now IDENTIFY a Lantronix device server on the network, but LDP exposes no
+# firmware version, so it cannot narrow to an affected build; and even with a marker, these are
+# command-injection / auth-bypass bugs whose exploitation is state-changing (root command execution),
+# which stay human-invoked, never auto-armed. No firmware for these families is in the ingest.
+#
+# THE FINDING (8 CVEs; affected: EDS5000 <=2.1.0.0R3, EDS3000PS <=3.1.0.0R2, G520/X300 <2.6.0.4R6,
+# E210/E220 <3.21.0.0R1; fixes: EDS5000 2.2.0.0R1, EDS3000PS 3.2.0.0R2, G520/X300 2.6.0.4R6,
+# E210/E220 3.21.0.0R1). CVSS copied from the advisory, never re-scored:
+#   CVE-2025-67038  CWE-78  OS command injection, UNAUTHENTICATED: the HTTP RPC module logs a failed
+#                   login by running a shell command with the username concatenated unsanitized ->
+#                   root RCE. CVSS3.1 9.8 AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (CVSS4 9.3). (EDS5000,
+#                   EDS3000PS, G520, X300, E210, E220)
+#   CVE-2025-67039  CWE-288 authentication bypass via alternate path: management-page auth bypassed
+#                   with a URL suffix + crafted Authorization header. CVSS3.1 9.8 AV:N/PR:N. (EDS3000PS)
+#   CVE-2025-67034  CWE-78  post-auth OS command injection (SSL credential delete) -> root. CVSS3.1
+#                   7.2 AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H (CVSS4 8.6). (EDS5000, G520, X300)
+#   CVE-2025-67035  CWE-78  post-auth OS command injection (SSH Client page delete) -> root. 7.2, as 67034.
+#   CVE-2025-67036  CWE-78  post-auth OS command injection (SSH Server page delete) -> root. 7.2. (EDS5000, G520, X300)
+#   CVE-2025-67037  CWE-78  post-auth OS command injection (Log Info log-file-name param) -> root. 7.2.
+#   CVE-2025-67041  CWE-78  post-auth OS command injection (Filesystem Browser TFTP host param) -> root.
+#                   CVSS3.1 7.2 AV:N/AC:L/PR:H/UI:N (CVSS4 8.6). (EDS3000PS)
+#   CVE-2025-70082  CWE-620 unverified password change: admin password changeable without the current
+#                   password. CVSS3.1 2.7 AV:N/PR:H (CVSS4 5.1). (EDS3000PS)
+# TO RE-ARM: none of these is a FINGERPRINT_ONLY identity. The command-injection and auth-bypass
+# paths are state-changing exploitation (root RCE) and stay standalone human-invoked scripts. The
+# lantronix_identity fingerprint already ships separately for inventory/correlation; pairing it with
+# a firmware-version source (LDP does not carry one) is the only route to an affected-build gate, and
+# even then exploitation stays unarmed.
+
+check_id: candidate-lantronix-eds-g520-x300-icsa-26-069-02
+protocol: lantronix
+cve_id: CVE-2025-67038
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (9.8 CRITICAL) — CVE-2025-67038 per CISA ICSA-26-069-02; representative of 8 CVEs, see description. Scores copied from the advisory, never re-scored."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  protocol_probe: lantronix_identity
+description: >
+  Lantronix EDS3000PS / EDS5000 / G520 / X300 / E210 / E220 device servers, CISA ICSA-26-069-02:
+  eight vulnerabilities, including an UNAUTHENTICATED OS command injection in the HTTP RPC
+  failed-login logging path giving root RCE (CVE-2025-67038, 9.8), an authentication bypass via an
+  alternate URL path + crafted Authorization header (CVE-2025-67039, 9.8), five post-authentication
+  (PR:H) OS command injections across the SSL/SSH/Log Info/Filesystem-Browser management pages
+  (CVE-2025-67034/-67035/-67036/-67037/-67041, root RCE), and an unverified admin password change
+  (CVE-2025-70082). Affected: EDS5000 <=2.1.0.0R3, EDS3000PS <=3.1.0.0R2, G520/X300 <2.6.0.4R6,
+  E210/E220 <3.21.0.0R1; see header for fixed versions. Candidate only — these are exploit-requiring
+  (root command execution / auth bypass), not a served identity marker; the separate
+  lantronix_identity fingerprint identifies the device but LDP carries no firmware version to gate an
+  affected build, and the exploitation paths are state-changing (kept out of any auto-armed check).
+advisory_url: "https://www.cisa.gov/news-events/ics-advisories/icsa-26-069-02"
+references:
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-069-02"
+- "https://nvd.nist.gov/vuln/detail/CVE-2025-67038"
+- "https://nvd.nist.gov/vuln/detail/CVE-2025-67039"

@@ -15,9 +15,11 @@ scan itself, and every future field would otherwise need to be added twice.
 from __future__ import annotations
 
 import csv
+import ipaddress
 import json
 import re
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -47,6 +49,166 @@ def _links_from_refs(references):
     return build_links(references=references)
 
 
+# ── OCSF 1.3.0 mapping helpers (core/reporter.py ScanReporter.to_ocsf). OCSF severity_id and
+# confidence_id are closed integer enums; a value we don't recognize maps to 0 (Unknown), never
+# guessed. "Unscored" findings (the majority here — default-cred checks with no CVE) map to
+# severity_id 0, honestly saying "finding present, no severity score", not Informational.
+_OCSF_SEVERITY_ID = {"critical": 5, "high": 4, "medium": 3, "low": 2}
+_OCSF_CONFIDENCE_ID = {"high": 3, "medium": 2, "low": 1}
+_CVSS_VER_RE = re.compile(r"CVSS:?\s*(\d+\.\d+)")
+_CVSS_VEC_RE = re.compile(r"AV:[^\s)]+")
+
+
+def _ocsf_iso_to_ms(ts: Optional[str]) -> Optional[int]:
+    """ISO-8601 timestamp (as core/logger.py writes it) -> epoch milliseconds, OCSF's `time` unit."""
+    if not ts:
+        return None
+    try:
+        return int(datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp() * 1000)
+    except (ValueError, TypeError):
+        return None
+
+
+def _ocsf_cvss(raw: Optional[str], score: Optional[float]) -> list:
+    """Build OCSF cvss objects from an EXISTING severity string — never invents a score (same rule as
+    _severity_band). Returns [] unless a numeric base score was already parsed, so no score means no
+    cvss object (the vulnerability's `severity` string still carries the raw value). version and
+    vector_string are included only when literally present in the source text."""
+    if score is None:
+        return []
+    obj = {"base_score": score}
+    if raw:
+        mv = _CVSS_VER_RE.search(raw)
+        if mv:
+            obj["version"] = mv.group(1)
+        mvec = _CVSS_VEC_RE.search(raw)
+        if mvec:
+            obj["vector_string"] = mvec.group(0)
+    return [obj]
+
+
+def _ocsf_observable_type_id(target: str) -> int:
+    """OCSF observable type_id: 2 = IP Address, 1 = Hostname."""
+    try:
+        ipaddress.ip_address(target)
+        return 2
+    except ValueError:
+        return 1
+
+
+# ── PDF support (core/reporter.py ScanReporter.to_pdf). The screen report is dark; print/PDF wants
+# a light, paginated layout. This override block activates only under print media, so it changes the
+# PDF without touching the on-screen HTML. Injected into _render_html(for_print=True).
+_PRINT_STYLE = """<style>
+  @page { size: A4; margin: 18mm 14mm 20mm; }
+  @media print {
+    :root {
+      --bg: #ffffff; --panel: #ffffff; --border: #cccccc; --text: #111111;
+      --muted: #555555; --accent: #0645ad; --danger: #b00020; --ok: #1a7f37;
+    }
+    body { max-width: none; padding: 0; }
+    .panel { break-inside: avoid; border-radius: 0; }
+    tr, svg, img { break-inside: avoid; }
+    thead { display: table-header-group; }
+    h1, h3 { break-after: avoid; }
+    a { color: #0645ad; text-decoration: underline; }
+    .kev-badge { color: #ffffff !important; background: #b00020 !important; }
+    /* Keep every table inside the page box. Without a bounded layout the long unbreakable cells
+       (ISO timestamps in the discovery inventory, NVD URLs in the References column) push the table
+       wider than A4 and it runs off the page. table-layout: fixed bounds the column widths and
+       overflow-wrap lets those tokens break so the content wraps instead of overflowing. */
+    table { table-layout: fixed; width: 100%; font-size: 0.72rem; }
+    th, td { overflow-wrap: anywhere; word-break: break-word; }
+    code { overflow-wrap: anywhere; }
+  }
+</style>"""
+
+
+def _html_to_pdf(html: str, out: Path) -> None:
+    """Render a self-contained HTML string to PDF with whatever renderer is installed, so the
+    scanner core carries no hard PDF dependency. Tries WeasyPrint (Python API), then a headless
+    Chromium/Chrome, then wkhtmltopdf. Raises RuntimeError naming the options if none is found."""
+    try:
+        from weasyprint import HTML as _WeasyHTML   # noqa: PLC0415
+    except Exception:   # noqa: BLE001 - ImportError, or OSError when its native libs are missing
+        _WeasyHTML = None
+    if _WeasyHTML is not None:
+        _WeasyHTML(string=html).write_pdf(str(out))
+        return
+
+    import shutil
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "report.html"
+        src.write_text(html, encoding="utf-8")
+        for chrome in ("chromium", "chromium-browser", "google-chrome",
+                       "google-chrome-stable", "chrome"):
+            exe = shutil.which(chrome)
+            if exe:
+                subprocess.run(
+                    [exe, "--headless", "--no-sandbox", "--disable-gpu",
+                     "--no-pdf-header-footer", f"--print-to-pdf={out}", src.as_uri()],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+        wk = shutil.which("wkhtmltopdf")
+        if wk:
+            subprocess.run([wk, "--enable-local-file-access", str(src), str(out)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+    raise RuntimeError(
+        "no PDF renderer found -- install one of: WeasyPrint (pip install weasyprint), "
+        "a Chromium/Chrome browser, or wkhtmltopdf")
+
+
+# ── run-to-run diff ─────────────────────────────────────────────────────────
+# What identifies an item across runs, and which fields count as a "change" when it persists.
+_FINDING_TRACK = ("status", "confidence", "severity_band", "cve_id")
+_DEVICE_TRACK = ("vendor", "model", "firmware", "matched_cves")
+
+
+def _finding_key(f: dict) -> tuple:
+    return (f.get("check_id") or "?", f.get("target") or "?")
+
+
+def _finding_fields(f: dict) -> dict:
+    return {k: f.get(k) for k in _FINDING_TRACK}
+
+
+def _device_key(d: dict) -> str:
+    return d.get("ip") or d.get("mac") or "?"
+
+
+def _device_fields(d: dict) -> dict:
+    extra = d.get("extra") or {}
+    return {"vendor": d.get("vendor"), "model": extra.get("model"),
+            "firmware": extra.get("firmware"),
+            "matched_cves": sorted(extra.get("matched_cves") or [])}
+
+
+def render_diff_text(diff: dict) -> str:
+    """Render a run-to-run diff (from ScanReporter.diff_runs) as one readable text block."""
+    c = diff["counts"]
+    noun = "device" if diff["kind"] == "discovery" else "finding"
+    out = [f"Run-to-run {diff['kind']} diff",
+           f"  old: {diff['old_log']}  ({c['old_total']} {noun}(s))",
+           f"  new: {diff['new_log']}  ({c['new_total']} {noun}(s))",
+           f"  appeared {c['appeared']} | cleared {c['cleared']} | "
+           f"changed {c['changed']} | unchanged {c['unchanged']}"]
+    if diff["appeared"]:
+        out.append("\nAppeared:")
+        out += [f"  + {a['key']}" for a in diff["appeared"]]
+    if diff["cleared"]:
+        out.append("\nCleared:")
+        out += [f"  - {a['key']}" for a in diff["cleared"]]
+    if diff["changed"]:
+        out.append("\nChanged:")
+        for a in diff["changed"]:
+            chs = ", ".join(f"{fld} {v['old']!r} -> {v['new']!r}" for fld, v in a["changes"].items())
+            out.append(f"  ~ {a['key']}  ({chs})")
+    return "\n".join(out)
+
+
 class ScanReporter:
     def __init__(self, output_dir: str):
         self.output_dir = Path(output_dir)
@@ -67,6 +229,59 @@ class ScanReporter:
                     except json.JSONDecodeError:
                         continue
         return records
+
+    def diff_runs(self, old_log, new_log, *, discovery: bool = False) -> dict:
+        """Classify each item in two saved runs as appeared / cleared / changed / unchanged.
+        Findings are keyed by (check_id, target); discovery devices by IP, then MAC. A "changed"
+        item is present in both runs with a differing tracked field (status / confidence / severity
+        band / CVE for a finding; vendor / model / firmware / matched-CVE set for a device). Raises
+        ValueError if either log has no records of the requested kind."""
+        old_log, new_log = Path(old_log), Path(new_log)
+        if discovery:
+            old_s = self.build_discovery_summary(old_log)
+            new_s = self.build_discovery_summary(new_log)
+            if old_s is None or new_s is None:
+                raise ValueError("one or both logs have no discovery records")
+            old_items = {_device_key(d): d for d in old_s["devices"]}
+            new_items = {_device_key(d): d for d in new_s["devices"]}
+            track, fields = _DEVICE_TRACK, _device_fields
+
+            def label(k, _it):
+                return k
+        else:
+            old_s = self.build_summary(old_log)
+            new_s = self.build_summary(new_log)
+            if old_s is None or new_s is None:
+                raise ValueError("one or both logs have no check findings")
+            old_items = {_finding_key(f): f for f in old_s["findings"]}
+            new_items = {_finding_key(f): f for f in new_s["findings"]}
+            track, fields = _FINDING_TRACK, _finding_fields
+
+            def label(k, _it):
+                return f"{k[0]} on {k[1]}"
+
+        ok, nk = set(old_items), set(new_items)
+        appeared = [{"key": label(k, new_items[k]), "item": new_items[k]}
+                    for k in sorted(nk - ok, key=str)]
+        cleared = [{"key": label(k, old_items[k]), "item": old_items[k]}
+                   for k in sorted(ok - nk, key=str)]
+        changed, unchanged = [], 0
+        for k in sorted(ok & nk, key=str):
+            of, nf = fields(old_items[k]), fields(new_items[k])
+            d = {fld: {"old": of.get(fld), "new": nf.get(fld)}
+                 for fld in track if of.get(fld) != nf.get(fld)}
+            if d:
+                changed.append({"key": label(k, new_items[k]), "changes": d, "item": new_items[k]})
+            else:
+                unchanged += 1
+        return {
+            "kind": "discovery" if discovery else "findings",
+            "old_log": str(old_log), "new_log": str(new_log),
+            "appeared": appeared, "cleared": cleared, "changed": changed,
+            "counts": {"appeared": len(appeared), "cleared": len(cleared),
+                       "changed": len(changed), "unchanged": unchanged,
+                       "old_total": len(old_items), "new_total": len(new_items)},
+        }
 
     @staticmethod
     def _severity_band(raw: Optional[str]) -> tuple[str, Optional[float]]:
@@ -166,8 +381,12 @@ class ScanReporter:
         findings = []
         for r in confirmed + fp_only:
             band, score = self._severity_band(r.get("severity"))
+            # Resolve the ATT&CK-for-ICS technique id first so enrich() can attach class-level
+            # technique context (who is known to use it) alongside the CVE-level threat intel.
+            mitre_id = (_link_resolver().technique_for(r.get("check_id")) or r.get("mitre_attack_id"))
             intel = _exploit_enrich(r.get("cve_id"), band,
-                                    status=r.get("status"), confidence=r.get("confidence"))
+                                    status=r.get("status"), confidence=r.get("confidence"),
+                                    technique=mitre_id)
             findings.append({
                 "kev": intel["kev"],
                 "kev_ransomware": intel["kev_ransomware"],
@@ -178,11 +397,13 @@ class ScanReporter:
                 "exposure": intel["exposure"],
                 # ATT&CK-for-ICS technique id (detection_hints.mitre_attack_id), resolved from the
                 # registry by check_id; falls back to the log record if a check left the registry.
-                "mitre_attack_id": (_link_resolver().technique_for(r.get("check_id"))
-                                    or r.get("mitre_attack_id")),
+                "mitre_attack_id": mitre_id,
                 # Public threat-intel context from an offline STIX bundle (None unless one is
                 # configured); the compact tag is already folded into priority_label.
                 "threat_intel": intel.get("threat_intel"),
+                # Class-level technique context (who is known to use this technique) -- a correlation
+                # signal, NOT attribution of this host to an actor; rendered with that caveat.
+                "technique_intel": intel.get("technique_intel"),
                 "check_id": r.get("check_id"),
                 "target": r.get("target"),
                 "protocol": r.get("protocol"),
@@ -204,6 +425,9 @@ class ScanReporter:
                 "description": r.get("description"),
                 "duration_ms": r.get("duration_ms"),
                 "evidence_hex": r.get("evidence_hex"),
+                # ISO-8601 detection time from the log record, carried through for the OCSF `time`
+                # field (to_ocsf). None-safe: to_ocsf falls back to the run time then to now.
+                "timestamp": r.get("timestamp"),
             })
 
         # Rank by real-world exploitability: confirmed over fingerprint-only, then KEV/EPSS priority,
@@ -221,8 +445,55 @@ class ScanReporter:
             "by_confidence": dict(sorted(by_confidence.items(), key=lambda kv: -kv[1])),
             "by_severity": dict(sorted(by_severity.items(), key=lambda kv: -kv[1])),
             "findings": findings,
+            "device_intel": self._device_intel_rollup(findings),
             "run_events": run_events,
         }
+
+    @staticmethod
+    def _device_intel_rollup(findings: list) -> list:
+        """Group the per-finding threat-intel context by target device, so a report can highlight which
+        discovered hosts carry threat intel. Two signal classes per device, kept distinct: CVE-level
+        (actors/campaigns/malware a bundle ties to a CVE the device has) and technique-level ('ttp_*':
+        who is known to use an ATT&CK-for-ICS technique the device's findings map to -- a class signal,
+        NOT attribution). Only devices with at least one intel signal are returned (devices whose CVEs
+        have no bundle context stay in the findings table, not here). Empty when no STIX bundle is loaded."""
+        def _push(lst: list, val) -> None:
+            if val and val not in lst:
+                lst.append(val)
+
+        by_dev: dict = {}
+        for f in findings:
+            tgt = f.get("target")
+            if not tgt:
+                continue
+            ti = f.get("threat_intel") or {}
+            tech = f.get("technique_intel") or {}
+            if not (ti or tech):
+                continue
+            d = by_dev.setdefault(tgt, {
+                "target": tgt, "cves": [], "kev": False, "max_epss": None, "techniques": [],
+                "actors": [], "campaigns": [], "malware": [],
+                "ttp_actors": [], "ttp_campaigns": [], "ttp_malware": [],
+            })
+            if f.get("cve_id"):
+                _push(d["cves"], f["cve_id"])
+            if f.get("kev"):
+                d["kev"] = True
+            if f.get("epss") is not None:
+                d["max_epss"] = f["epss"] if d["max_epss"] is None else max(d["max_epss"], f["epss"])
+            if f.get("mitre_attack_id"):
+                _push(d["techniques"], f["mitre_attack_id"])
+            for key in ("actors", "campaigns", "malware"):
+                for v in (ti.get(key) or []):
+                    _push(d[key], v)
+                for v in (tech.get(key) or []):
+                    _push(d["ttp_" + key], v)
+
+        out = [d for d in by_dev.values()
+               if d["actors"] or d["campaigns"] or d["malware"]
+               or d["ttp_actors"] or d["ttp_campaigns"] or d["ttp_malware"]]
+        out.sort(key=lambda d: (d["kev"], d["max_epss"] or 0.0, len(d["cves"])), reverse=True)
+        return out
 
     def summarize(self, log_path: Optional[Path] = None) -> None:
         summary = self.build_summary(log_path)
@@ -270,6 +541,28 @@ class ScanReporter:
             for level, count in summary["by_confidence"].items():
                 print(f"    {level:<10} {count}")
 
+        device_intel = summary.get("device_intel") or []
+        if device_intel:
+            print("\n  Threat intel by device (offline STIX bundle):")
+            for d in device_intel:
+                flags = []
+                if d["kev"]:
+                    flags.append("KEV")
+                if d["max_epss"] is not None:
+                    flags.append(f"EPSS {d['max_epss']:.0%}")
+                head = f"    {d['target']}"
+                if flags:
+                    head += f"  [{', '.join(flags)}]"
+                if d["cves"]:
+                    head += f"  {len(d['cves'])} CVE(s)"
+                print(head)
+                cve_lvl = (d["actors"] or []) + (d["campaigns"] or []) + (d["malware"] or [])
+                if cve_lvl:
+                    print(f"      CVE-linked: {', '.join(cve_lvl)}")
+                ttp_lvl = (d["ttp_actors"] or []) + (d["ttp_campaigns"] or []) + (d["ttp_malware"] or [])
+                if ttp_lvl:
+                    print(f"      Technique-level (class signal, not attribution): {', '.join(ttp_lvl)}")
+
         print("=" * 60 + "\n")
 
     def to_html(
@@ -313,6 +606,10 @@ class ScanReporter:
             "check_id", "target", "protocol", "status", "confidence",
             "cve_id", "nvd_url", "kev", "kev_ransomware", "epss", "priority_label",
             "mitre_attack_id", "can_id", "severity_raw", "severity_band",
+            # Threat-intel context from an offline STIX bundle (empty without one). ti_* are CVE-linked;
+            # ttp_users is class-level (who is known to use the finding's ATT&CK technique), NOT host
+            # attribution -- see the column's provenance in to_sarif/the HTML device rollup.
+            "ti_actors", "ti_malware", "ttp_users",
             "references", "links", "destructive", "description", "duration_ms",
         ]
         if include_evidence:
@@ -328,6 +625,13 @@ class ScanReporter:
                 row["nvd_url"] = (f"https://nvd.nist.gov/vuln/detail/{finding['cve_id']}"
                                   if finding.get("cve_id") else "")
                 row["links"] = "; ".join(l["url"] for l in finding.get("links", []))
+                ti = finding.get("threat_intel") or {}
+                tech = finding.get("technique_intel") or {}
+                row["ti_actors"] = "; ".join(ti.get("actors") or [])
+                row["ti_malware"] = "; ".join(ti.get("malware") or [])
+                row["ttp_users"] = "; ".join((tech.get("actors") or [])
+                                             + (tech.get("campaigns") or [])
+                                             + (tech.get("malware") or []))
                 if not include_evidence:
                     row.pop("evidence_hex", None)
                 writer.writerow(row)
@@ -360,6 +664,32 @@ class ScanReporter:
         # SARIF result level from the CVSS band; status/confidence ride in properties, not the level.
         _level = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}
 
+        # SARIF taxonomy: MITRE ATT&CK for ICS. A technique id is a classification, so it is expressed
+        # the SARIF-native way -- a `taxonomies` toolComponent of taxa, with each rule linked to its
+        # taxon via a `relationships` entry -- in addition to the `attack/<id>` tag that tag-reading
+        # consumers (e.g. code scanning) use. STIX threat-intel (actors/campaigns/malware) is NOT a
+        # taxonomy and stays in the result property bag. Technique names come from the loaded ATT&CK
+        # bundle when present (core/stix_feed.technique_name); the taxonomy lists only the techniques
+        # findings actually reference, so isComprehensive is false.
+        from core import stix_feed as _stix
+        _ATTACK_ICS_GUID = "f8e7d6c5-b4a3-4210-9f8e-7d6c5b4a3210"  # stable component guid for cross-refs
+        tech_ids: list[str] = []
+        for f in summary["findings"]:
+            tid = f.get("mitre_attack_id")
+            if tid and tid not in tech_ids:
+                tech_ids.append(tid)
+        taxa: list[dict] = []
+        taxon_index: dict[str, int] = {}
+        for tid in tech_ids:
+            taxon_index[tid] = len(taxa)
+            base, _, sub = str(tid).partition(".")
+            help_uri = f"https://attack.mitre.org/techniques/{base}/" + (f"{sub}/" if sub else "")
+            taxon = {"id": tid, "helpUri": help_uri}
+            name = _stix.technique_name(tid)
+            if name:
+                taxon["name"] = name
+            taxa.append(taxon)
+
         rules: list[dict] = []
         rule_index: dict[str, int] = {}
         results: list[dict] = []
@@ -381,6 +711,18 @@ class ScanReporter:
                 if f.get("mitre_attack_id"):
                     rule["properties"]["tags"].append(f"attack/{str(f['mitre_attack_id']).lower()}")
                     rule["properties"]["mitre_attack_id"] = f["mitre_attack_id"]
+                    ti = taxon_index.get(f["mitre_attack_id"])
+                    if ti is not None:
+                        # kind "relevant": the rule detects activity relevant to the technique -- an
+                        # honest link, not a claim the rule is equal to or a superset of the technique.
+                        rule["relationships"] = [{
+                            "target": {
+                                "id": f["mitre_attack_id"], "index": ti,
+                                "toolComponent": {"name": "MITRE ATT&CK for ICS",
+                                                  "guid": _ATTACK_ICS_GUID, "index": 0},
+                            },
+                            "kinds": ["relevant"],
+                        }]
                 rules.append(rule)
 
             props = {
@@ -393,6 +735,13 @@ class ScanReporter:
             }
             if f.get("threat_intel"):
                 props["threat_intel"] = f["threat_intel"]
+            if f.get("technique_intel"):
+                # Class-level ATT&CK-technique context. The `basis` key is carried into the machine
+                # output so a SARIF consumer cannot mistake it for attribution of this host to an actor.
+                props["technique_intel"] = {
+                    "basis": "class-level: technique used against this class of device, not host attribution",
+                    **f["technique_intel"],
+                }
             if include_evidence and f.get("evidence_hex"):
                 props["evidence_hex"] = f["evidence_hex"]
             props = {k: v for k, v in props.items() if v is not None}
@@ -409,20 +758,428 @@ class ScanReporter:
                 }]
             results.append(result)
 
+        run = {
+            "tool": {"driver": {
+                "name": "icsScanner",
+                "informationUri": "https://github.com/BishopFox/icsscanner",
+                "version": _ver,
+                "rules": rules,
+            }},
+            "results": results,
+        }
+        if taxa:
+            run["taxonomies"] = [{
+                "name": "MITRE ATT&CK for ICS",
+                "guid": _ATTACK_ICS_GUID,
+                "organization": "MITRE",
+                "informationUri": "https://attack.mitre.org/matrices/ics/",
+                "shortDescription": {"text": "MITRE ATT&CK for Industrial Control Systems technique taxonomy."},
+                "isComprehensive": False,   # only techniques referenced by findings are listed
+                "taxa": taxa,
+            }]
         doc = {
             "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
             "version": "2.1.0",
-            "runs": [{
-                "tool": {"driver": {
-                    "name": "icsScanner",
-                    "informationUri": "https://github.com/BishopFox/icsscanner",
-                    "version": _ver,
-                    "rules": rules,
-                }},
-                "results": results,
-            }],
+            "runs": [run],
         }
         out.write_text(json.dumps(doc, indent=2, default=str) + "\n", encoding="utf-8")
+        return out
+
+    def to_ocsf(
+        self,
+        log_path: Optional[Path] = None,
+        output_path: Optional[Path] = None,
+        include_evidence: bool = False,
+    ) -> Path:
+        """OCSF 1.3.0 Findings export for SIEM / security-data-lake ingestion (AWS Security Lake,
+        Splunk, etc.). Output is a JSON array of OCSF event objects — the format Security Lake and
+        Hub consume — one per finding (confirmed + fingerprint-only, the same set to_sarif/to_csv
+        use). Raises ValueError if no log/records found.
+
+        Class choice per finding (deliberate, not a shortcut): OCSF Vulnerability Finding (2002)
+        requires at_least_one(cve, cwe) in each `vulnerabilities` entry. A CVE-bearing finding maps
+        to 2002 with that CVE; the many default-credential / config findings here carry no CVE and
+        no structured CWE, so forcing them into 2002 would be invalid — they map to Detection
+        Finding (2004) instead, carried in finding_info + message. Both classes share the common
+        `finding` base built below.
+
+        Profiles: this export does NOT declare the cloud/osint/host OCSF profiles, so the profile-
+        gated `cloud` and `osint` attributes are not required and are omitted (there is no cloud
+        context for an on-prem OT scan, and fabricating one would be wrong). Scanner-specific context
+        OCSF has no native field for (scan status, confidence, KEV/EPSS, exposure, ATT&CK-for-ICS,
+        STIX intel) rides in the OCSF-sanctioned `unmapped` bag so nothing is lost or misrepresented.
+        """
+        summary = self.build_summary(log_path)
+        if summary is None:
+            raise ValueError(f"no check records found for {log_path or self._latest_log()}")
+
+        try:
+            from icsscanner import VERSION as _ver
+        except Exception:   # noqa: BLE001 - version is cosmetic metadata, never block the export
+            _ver = "0"
+
+        path = summary["log_path"]
+        out = output_path or path.with_suffix(".ocsf.json")
+
+        metadata = {
+            "version": "1.3.0",   # OCSF schema version this document conforms to
+            "product": {"name": "icsScanner", "vendor_name": "icsScanner", "version": _ver},
+        }
+        run_start = next((e for e in summary["run_events"] if e.get("type") == "run_start"), None)
+        run_ms = _ocsf_iso_to_ms(run_start.get("timestamp")) if run_start else None
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+        events: list[dict] = []
+        for f in summary["findings"]:
+            tgt = f.get("target")
+            band = (f.get("severity_band") or "").lower()
+            desc = f.get("description") or f.get("check_id") or "finding"
+            links = f.get("links") or []
+
+            observables = []
+            if tgt:
+                observables.append({"name": "target.host",
+                                    "type_id": _ocsf_observable_type_id(tgt), "value": tgt})
+            if f.get("cve_id"):
+                # OCSF observable type_id 18 = "CVE Object: uid"
+                observables.append({"name": "vulnerability.cve.uid", "type_id": 18,
+                                    "value": f["cve_id"]})
+
+            finding_info = {
+                "uid": f"{f.get('check_id')}:{tgt}",   # stable per (check, host)
+                "title": desc[:200],
+                "desc": f.get("description") or desc,
+            }
+            if links:
+                finding_info["src_url"] = links[0].get("url")
+
+            unmapped = {
+                "scanner_status": f.get("status"),
+                "confidence": f.get("confidence"),
+                "protocol": f.get("protocol"),
+                "kev": f.get("kev"),
+                "kev_ransomware": f.get("kev_ransomware"),
+                "epss": f.get("epss"),
+                "priority_label": f.get("priority_label"),
+                "exposure": f.get("exposure"),
+                "mitre_attack_id": f.get("mitre_attack_id"),
+                "can_id": f.get("can_id"),
+                "destructive": f.get("destructive"),
+                "references": [l.get("url") for l in links if l.get("url")] or None,
+            }
+            if f.get("threat_intel"):
+                unmapped["threat_intel"] = f["threat_intel"]
+            if f.get("technique_intel"):
+                unmapped["technique_intel"] = {
+                    "basis": "class-level: technique used against this class of device, not host attribution",
+                    **f["technique_intel"],
+                }
+            if include_evidence and f.get("evidence_hex"):
+                unmapped["evidence_hex"] = f["evidence_hex"]
+            unmapped = {k: v for k, v in unmapped.items() if v is not None}
+
+            event = {
+                "activity_id": 1, "activity_name": "Create",
+                "category_uid": 2, "category_name": "Findings",
+                "time": _ocsf_iso_to_ms(f.get("timestamp")) or run_ms or now_ms,
+                "metadata": metadata,
+                "severity_id": _OCSF_SEVERITY_ID.get(band, 0),
+                "severity": f.get("severity_band") or "Unscored",
+                "status_id": 1, "status": "New",
+                "status_detail": f.get("status"),
+                "confidence_id": _OCSF_CONFIDENCE_ID.get((f.get("confidence") or "").lower(), 0),
+                "message": desc,
+                "finding_info": finding_info,
+                "observables": observables,
+                "resources": [{"name": tgt, "type": "host", "uid": tgt}] if tgt else [],
+                "unmapped": unmapped,
+            }
+
+            if f.get("cve_id"):
+                event["class_uid"] = 2002
+                event["class_name"] = "Vulnerability Finding"
+                event["type_uid"] = 200201   # class_uid * 100 + activity_id
+                cve = {"uid": f["cve_id"]}
+                cvss = _ocsf_cvss(f.get("severity_raw"), f.get("severity_score"))
+                if cvss:
+                    cve["cvss"] = cvss
+                vuln = {"cve": cve, "title": desc[:200], "desc": f.get("description") or desc}
+                refs = [l.get("url") for l in links if l.get("url")]
+                if refs:
+                    vuln["references"] = refs
+                if f.get("severity_raw"):
+                    vuln["severity"] = f["severity_raw"]
+                if f.get("kev"):
+                    vuln["is_exploit_available"] = True   # on CISA KEV = known exploited in the wild
+                event["vulnerabilities"] = [vuln]
+            else:
+                # No CVE -> Detection Finding (2004); the finding rides in finding_info + message.
+                event["class_uid"] = 2004
+                event["class_name"] = "Detection Finding"
+                event["type_uid"] = 200401
+                finding_info["types"] = [f.get("protocol") or "ics"]
+
+            events.append(event)
+
+        out.write_text(json.dumps(events, indent=2, default=str) + "\n", encoding="utf-8")
+        return out
+
+    def to_detections_ocsf(self, log_path: Optional[Path] = None,
+                           output_path: Optional[Path] = None) -> Path:
+        """OCSF 1.3.0 Detection Finding (class 2004) export of the passive observed-activity
+        detections -- the machine-readable form of the discovery report's Observed Activity section,
+        for SIEM / security-data-lake ingestion. One event per target host, aggregating the
+        signatures it matched; the MITRE ATT&CK-for-ICS technique(s) ride in the OCSF `attacks`
+        array. Deliberately a Detection Finding, NOT a Vulnerability Finding: a signature match on
+        the wire is observed activity, not a confirmed vulnerability, and the finding_info/message
+        say so. Raises ValueError if the log holds no detection records.
+
+        This is the pcap/passive-capture counterpart to to_ocsf() (which covers CVE/credential check
+        findings); a passive capture usually produces detections, not check findings, so the two
+        exports cover different evidence and a capture can legitimately have one without the other."""
+        summary = self.build_discovery_summary(log_path)
+        dets = (summary or {}).get("detections")
+        if not dets or not dets.get("targets"):
+            raise ValueError(f"no detection records found for {log_path or self._latest_log()}")
+
+        try:
+            from icsscanner import VERSION as _ver
+        except Exception:   # noqa: BLE001 - version is cosmetic metadata, never block the export
+            _ver = "0"
+
+        path = summary["log_path"]
+        out = output_path or path.with_suffix(".detections.ocsf.json")
+        metadata = {
+            "version": "1.3.0",
+            "product": {"name": "icsScanner", "vendor_name": "icsScanner", "version": _ver},
+        }
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+        # Per-target observed window, computed from the raw detection rows (target rows don't carry ts).
+        window: dict = {}
+        for d in dets.get("detections", []):
+            ms = _ocsf_iso_to_ms(d.get("ts_iso"))
+            if ms is None:
+                continue
+            w = window.setdefault(d.get("dst"), [ms, ms])
+            w[0] = min(w[0], ms)
+            w[1] = max(w[1], ms)
+
+        events: list[dict] = []
+        for t in dets["targets"]:
+            dst = t.get("dst")
+            modes = t.get("modes") or []
+            checks = t.get("checks") or []
+            techs = t.get("techniques") or []
+            fts = t.get("finding_types") or []
+            # broad == exploitation-class signature, narrow == recon; map to the OCSF severity enum.
+            band = "high" if "broad" in modes else "low"
+            desc = (f"Observed activity on {dst}: {t.get('count')} detection(s) matching "
+                    f"{', '.join(checks) or 'ICS signatures'}"
+                    + (f" [{', '.join(fts)}]" if fts else "")
+                    + ". Traffic matching a check signature on the wire, not confirmed compromise.")
+            observables = []
+            if dst:
+                observables.append({"name": "dst.host",
+                                    "type_id": _ocsf_observable_type_id(dst), "value": dst})
+            w = window.get(dst)
+            unmapped = {
+                "modes": modes or None,
+                "checks": checks or None,
+                "finding_types": fts or None,
+                "detection_count": t.get("count"),
+                "identity": t.get("identity") or None,
+                "mitre_attack_ids": techs or None,
+                "observed_window": ({"start_time": w[0], "end_time": w[1]} if w else None),
+                "basis": "observed activity: traffic matching a check signature, not confirmed compromise",
+            }
+            unmapped = {k: v for k, v in unmapped.items() if v is not None}
+            finding_info = {
+                "uid": f"detection:{dst}",
+                "title": f"Observed ICS activity on {dst}"[:200],
+                "desc": desc,
+                "types": fts or ["observed-activity"],
+            }
+            event = {
+                "activity_id": 1, "activity_name": "Create",
+                "category_uid": 2, "category_name": "Findings",
+                "class_uid": 2004, "class_name": "Detection Finding", "type_uid": 200401,
+                "time": (w[1] if w else now_ms),
+                "metadata": metadata,
+                "severity_id": _OCSF_SEVERITY_ID.get(band, 0),
+                "severity": "High" if band == "high" else "Low",
+                "status_id": 1, "status": "New",
+                "message": desc,
+                "finding_info": finding_info,
+                "observables": observables,
+                "resources": [{"name": dst, "type": "host", "uid": dst}] if dst else [],
+                "unmapped": unmapped,
+            }
+            if techs:
+                event["attacks"] = [{"technique": {"uid": tid}} for tid in techs]
+            events.append(event)
+
+        out.write_text(json.dumps(events, indent=2, default=str) + "\n", encoding="utf-8")
+        return out
+
+    def to_detections_sarif(self, log_path: Optional[Path] = None,
+                            output_path: Optional[Path] = None) -> Path:
+        """SARIF 2.1.0 export of the passive observed-activity detections, one result per (target
+        host, matched check). Each result's level is `warning` (broad / exploitation-class) or `note`
+        (narrow / recon) -- never `error`, because a signature match is observed activity, not a
+        confirmed finding. MITRE ATT&CK for ICS is expressed as a taxonomy + rule relationship, the
+        same way to_sarif does it. The pcap/passive counterpart to to_sarif(). Raises ValueError if
+        the log holds no detection records."""
+        summary = self.build_discovery_summary(log_path)
+        dets = (summary or {}).get("detections")
+        if not dets or not dets.get("targets"):
+            raise ValueError(f"no detection records found for {log_path or self._latest_log()}")
+
+        try:
+            from icsscanner import VERSION as _ver
+        except Exception:   # noqa: BLE001 - version is cosmetic metadata, never block the export
+            _ver = "0"
+
+        path = summary["log_path"]
+        out = output_path or path.with_suffix(".detections.sarif")
+
+        # check_id -> technique / finding_type, recovered from the raw detection rows.
+        check_tech: dict = {}
+        check_ft: dict = {}
+        for d in dets.get("detections", []):
+            cid = d.get("check_id")
+            if not cid:
+                continue
+            if d.get("mitre"):
+                check_tech.setdefault(cid, d["mitre"])
+            if d.get("finding_type"):
+                check_ft.setdefault(cid, d["finding_type"])
+
+        from core import stix_feed as _stix
+        _ATTACK_ICS_GUID = "f8e7d6c5-b4a3-4210-9f8e-7d6c5b4a3210"
+        tech_ids = [tid for tid in (dets.get("by_mitre") or {}) if tid]
+        taxa: list[dict] = []
+        taxon_index: dict[str, int] = {}
+        for tid in tech_ids:
+            taxon_index[tid] = len(taxa)
+            base, _, sub = str(tid).partition(".")
+            help_uri = f"https://attack.mitre.org/techniques/{base}/" + (f"{sub}/" if sub else "")
+            taxon = {"id": tid, "helpUri": help_uri}
+            name = _stix.technique_name(tid)
+            if name:
+                taxon["name"] = name
+            taxa.append(taxon)
+
+        rules: list[dict] = []
+        rule_index: dict[str, int] = {}
+        results: list[dict] = []
+        for t in dets["targets"]:
+            dst = t.get("dst")
+            modes = t.get("modes") or []
+            lvl = "warning" if "broad" in modes else "note"
+            for cid in (t.get("checks") or []):
+                if cid not in rule_index:
+                    rule_index[cid] = len(rules)
+                    rule = {
+                        "id": cid, "name": cid,
+                        "shortDescription": {"text": (check_ft.get(cid) or "observed ICS activity")[:120]},
+                        "properties": {"tags": ["ics", "ot", "observed-activity"]},
+                    }
+                    tid = check_tech.get(cid)
+                    if tid:
+                        base, _, sub = str(tid).partition(".")
+                        rule["helpUri"] = (f"https://attack.mitre.org/techniques/{base}/"
+                                           + (f"{sub}/" if sub else ""))
+                        rule["properties"]["tags"].append(f"attack/{str(tid).lower()}")
+                        rule["properties"]["mitre_attack_id"] = tid
+                        ti = taxon_index.get(tid)
+                        if ti is not None:
+                            rule["relationships"] = [{
+                                "target": {
+                                    "id": tid, "index": ti,
+                                    "toolComponent": {"name": "MITRE ATT&CK for ICS",
+                                                      "guid": _ATTACK_ICS_GUID, "index": 0},
+                                },
+                                "kinds": ["relevant"],
+                            }]
+                    rules.append(rule)
+
+                props = {
+                    "modes": modes,
+                    "detection_count": t.get("count"),
+                    "mitre_attack_id": check_tech.get(cid),
+                    "finding_type": check_ft.get(cid),
+                    "identity": t.get("identity") or None,
+                    "basis": "observed activity on the wire, not confirmed compromise",
+                }
+                props = {k: v for k, v in props.items() if v is not None}
+                result = {
+                    "ruleId": cid, "ruleIndex": rule_index[cid], "level": lvl,
+                    "message": {"text": f"Observed activity matching {cid} on {dst}"},
+                    "properties": props,
+                }
+                if dst:
+                    result["locations"] = [{
+                        "logicalLocations": [{"fullyQualifiedName": dst, "kind": "resource"}],
+                    }]
+                results.append(result)
+
+        run = {
+            "tool": {"driver": {
+                "name": "icsScanner",
+                "informationUri": "https://github.com/BishopFox/icsscanner",
+                "version": _ver,
+                "rules": rules,
+            }},
+            "results": results,
+        }
+        if taxa:
+            run["taxonomies"] = [{
+                "name": "MITRE ATT&CK for ICS",
+                "guid": _ATTACK_ICS_GUID,
+                "organization": "MITRE",
+                "informationUri": "https://attack.mitre.org/matrices/ics/",
+                "shortDescription": {"text": "MITRE ATT&CK for Industrial Control Systems technique taxonomy."},
+                "isComprehensive": False,
+                "taxa": taxa,
+            }]
+        doc = {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [run],
+        }
+        out.write_text(json.dumps(doc, indent=2, default=str) + "\n", encoding="utf-8")
+        return out
+
+    def to_pdf(
+        self,
+        log_path: Optional[Path] = None,
+        output_path: Optional[Path] = None,
+        include_evidence: bool = False,
+    ) -> Path:
+        """PDF of the findings report, for executive / paper delivery (Nessus, Tenable OT and the
+        rest all ship one). The PDF is the same report `build_summary` feeds `to_html`, rendered
+        with a print-optimized light theme (see _PRINT_STYLE). Rendering uses whatever engine is
+        installed (WeasyPrint, headless Chromium, or wkhtmltopdf) so the core stays dependency-light.
+
+        If no renderer is installed, this writes the print-ready HTML next to the intended PDF and
+        raises RuntimeError naming it, so the user can render it with any browser's Print to PDF.
+        Raises ValueError if no log/records found."""
+        summary = self.build_summary(log_path)
+        if summary is None:
+            raise ValueError(f"no check records found for {log_path or self._latest_log()}")
+
+        path = summary["log_path"]
+        out = output_path or path.with_suffix(".pdf")
+        html = _render_html(summary, include_evidence=include_evidence, for_print=True)
+        try:
+            _html_to_pdf(html, out)
+        except RuntimeError as e:
+            fallback = out.with_suffix(".print.html")
+            fallback.write_text(html, encoding="utf-8")
+            raise RuntimeError(
+                f"{e}. Wrote print-ready HTML to {fallback} -- open it and use the browser's "
+                f"Print to PDF.") from e
         return out
 
     # ── Discovery (core/discovery.py) — a separate aggregation path, not merged into
@@ -502,6 +1259,32 @@ class ScanReporter:
         out.write_text(_render_discovery_html(summary), encoding="utf-8")
         return out
 
+    def to_discovery_pdf(self, log_path: Optional[Path] = None, output_path: Optional[Path] = None) -> Path:
+        """PDF of the device-inventory discovery report (the passive/pcap/active-scan asset list +
+        CPG/NIST alignment), the discovery-side counterpart to to_pdf(). Renders to_discovery_html's
+        report with the shared print-optimized light theme and converts through the same renderer
+        detection (WeasyPrint, headless Chromium, or wkhtmltopdf), so the core carries no hard PDF
+        dependency.
+
+        With no renderer installed, writes the print-ready HTML next to the intended PDF and raises
+        RuntimeError naming it. Raises ValueError if no discovery records are found."""
+        summary = self.build_discovery_summary(log_path)
+        if summary is None:
+            raise ValueError(f"no discovery records found for {log_path or self._latest_log()}")
+
+        path = summary["log_path"]
+        out = output_path or path.with_suffix(".pdf")
+        html = _render_discovery_html(summary, for_print=True)
+        try:
+            _html_to_pdf(html, out)
+        except RuntimeError as e:
+            fallback = out.with_suffix(".print.html")
+            fallback.write_text(html, encoding="utf-8")
+            raise RuntimeError(
+                f"{e}. Wrote print-ready HTML to {fallback} -- open it and use the browser's "
+                f"Print to PDF.") from e
+        return out
+
     def to_discovery_svg(self, log_path: Optional[Path] = None, output_path: Optional[Path] = None) -> Path:
         """Hand-rolled, dependency-free SVG device map — NOT an inferred network topology (ARP/
         Sparkplug don't reveal who-talks-to-whom), the caption says so explicitly rather than
@@ -562,7 +1345,8 @@ class ScanReporter:
         return out
 
 
-def _render_html(summary: dict, include_evidence: bool) -> str:
+def _render_html(summary: dict, include_evidence: bool, for_print: bool = False) -> str:
+    print_style = _PRINT_STYLE if for_print else ""
     def esc(s) -> str:
         if s is None:
             return ""
@@ -656,6 +1440,38 @@ def _render_html(summary: dict, include_evidence: bool) -> str:
         )
     evidence_header = "<th>Evidence (hex, truncated)</th>" if include_evidence else ""
 
+    # Threat-intel-by-device panel (only when an offline STIX bundle produced context). CVE-level and
+    # technique-level signals are shown in separate columns; the technique-level column is labeled a
+    # class signal, never attribution of the host to a named actor.
+    device_intel_html = ""
+    di_rows = ""
+    for d in (summary.get("device_intel") or []):
+        badges = ""
+        if d["kev"]:
+            badges += ' <span class="kev-badge">KEV</span>'
+        if d["max_epss"] is not None and d["max_epss"] >= 0.01:
+            badges += f' <span class="epss-badge">EPSS {d["max_epss"]:.0%}</span>'
+        cve_lvl = ", ".join((d["actors"] or []) + (d["campaigns"] or []) + (d["malware"] or [])) or "—"
+        ttp_lvl = ", ".join((d["ttp_actors"] or []) + (d["ttp_campaigns"] or []) + (d["ttp_malware"] or [])) or "—"
+        techs = ", ".join(d["techniques"] or []) or "—"
+        di_rows += (
+            f"<tr><td>{esc(d['target'])}{badges}</td>"
+            f"<td>{esc(', '.join(d['cves']) or '—')}</td>"
+            f"<td>{esc(cve_lvl)}</td>"
+            f"<td>{esc(techs)}</td>"
+            f"<td>{esc(ttp_lvl)}</td></tr>"
+        )
+    if di_rows:
+        device_intel_html = f"""
+  <div class="panel">
+    <h3>Threat intel by device <span class="src-mini">(offline STIX bundle)</span></h3>
+    <table>
+      <tr><th>Device</th><th>CVEs</th><th>CVE-linked actors / campaigns / malware</th>
+        <th>ATT&amp;CK techniques</th><th>Technique-level (class signal, not attribution)</th></tr>
+      {di_rows}
+    </table>
+  </div>"""
+
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -686,6 +1502,7 @@ def _render_html(summary: dict, include_evidence: bool) -> str:
   a {{ color: var(--accent); }}
   code {{ font-family: ui-monospace, SFMono-Regular, monospace; }}
 </style>
+{print_style}
 </head>
 <body>
   <h1>icsScanner Report</h1>
@@ -706,7 +1523,7 @@ def _render_html(summary: dict, include_evidence: bool) -> str:
   {rollup_table("By Protocol", summary["by_protocol"])}
   {rollup_table("Confirmed-Finding Confidence Breakdown", summary["by_confidence"])}
   {rollup_table("Confirmed-Finding Severity Breakdown", summary["by_severity"])}
-
+  {device_intel_html}
   <div class="panel">
     <h3>Findings (confirmed + fingerprint-only)</h3>
     <table>
@@ -729,9 +1546,11 @@ def _esc(s) -> str:
     )
 
 
-def _render_discovery_html(summary: dict) -> str:
+def _render_discovery_html(summary: dict, for_print: bool = False) -> str:
     """Same cool-toned dark palette as _render_html() above — deliberately, not by omission. See
-    ScanReporter.to_discovery_html()'s docstring for why."""
+    ScanReporter.to_discovery_html()'s docstring for why. for_print injects the shared print/PDF
+    light-theme block (_PRINT_STYLE), used by to_discovery_pdf()."""
+    print_style = _PRINT_STYLE if for_print else ""
     rows = "".join(
         f"<tr><td>{_esc(d.get('ip'))}</td><td>{_esc(d.get('mac')) or '&mdash;'}</td>"
         f"<td>{_esc(d.get('vendor'))}</td><td>{_esc(d.get('method'))}</td>"
@@ -776,6 +1595,7 @@ def _render_discovery_html(summary: dict) -> str:
   .note {{ color: var(--muted); font-size: 0.82rem; }}
   .cpg-yes {{ color: var(--ok); font-size: 0.72rem; font-weight: 600; border: 1px solid var(--ok); border-radius: 4px; padding: 0 5px; }}
 </style>
+{print_style}
 </head>
 <body>
   <h1>icsScanner Discovery Report</h1>

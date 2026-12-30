@@ -1,0 +1,63 @@
+# Digi device-server identity fingerprint via ADDP (Advanced Device Discovery Protocol), UDP 2362.
+# Unauthenticated, read-only, FINGERPRINT_ONLY. Built 2026-12-24 (ICSA build-queue sweep) to stand
+# up Digi device-server identity: ICSA-26-188-07 covers Digi PortServer TS / Digi One SP / Digi One
+# IA (tracked as a candidate record), and Digi had no identity probe at all -- the existing
+# checks/http/digi-*-default-creds.yaml are gated on vendor "Digi International" with nothing to
+# produce it. This fills that gap and identifies a Digi device server for inventory + CVE correlation.
+#
+# VENDOR-CONFIRMED RESPONDER: ADDP is Digi's own documented discovery protocol on UDP 2362 (Digi KB
+# "What ports are used with Digi's Device discovery protocols"; Digi One / PortServer TS 2/4 user
+# guide 92000305_E lists ADDP as a discovery protocol for these devices). The reference tool below
+# records live ADDP replies from PortServer TS and Digi One SP specifically. (PortServer *II* is the
+# exception -- it answers only SNMP, not ADDP -- but that is not this advisory's product.)
+#
+# WIRE FORMAT SOURCED, NOT RECALLED: see core/fingerprint.py probe_digi_addp_identity() and
+# checks/digi_addp/native/digi_addp_identity.py. The format is the public GPLv3 reference
+# implementation severach/addp (addp.pl, github.com/severach/addp), read this pass. The probe sends
+# ONLY the discovery request (magic 'DIGI', type 0x0001, all-FF target MAC -> 'DIGI'+0x0002 TLV reply
+# carrying MAC/firmware/hardware name); it deliberately never sends the state-changing ADDP packets
+# (STATIC_NETCONFIG 0x0003, REBOOT 0x0005, DHCP 0x0007). Read-only identity, benign.
+#
+# A CONFIRMED result = a well-formed 'DIGI'+0x0002 DISCOVERY_RESPONSE, which is a Digi device server
+# since ADDP is Digi-proprietary. confidence=high: the proprietary protocol match is unambiguous (the
+# same exact-structured-reply bar the Cisco Smart Install and Lantronix LDP identity probes use). No
+# CVE -- asset identification, not a vulnerability.
+check_id: digi-device-server-addp-identity-fingerprint
+protocol: digi_addp
+kind: native
+module: checks.digi_addp.native.digi_addp_identity
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  protocol_probe: digi_addp_identity
+detection_hints:
+  transport: udp
+  app_protocol: digi_addp
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "This scanner's Digi ADDP discovery request -- magic 'DIGI' (0x44494749), packet type 0x0001 (DISCOVERY_REQUEST), 6-byte all-FF target MAC -- sent to UDP/2362 (Digi's documented discovery port). The response (magic 'DIGI', type 0x0002, TLV body with MAC/firmware/hardware name) identifies the device as a Digi device server (PortServer TS / Digi One / Connect family)."
+    patterns:
+      - context: request
+        regex: "^DIGI\\x00\\x01\\x00\\x06\\xff\\xff\\xff\\xff\\xff\\xff$"
+  broad:
+    description: "Any Digi ADDP packet reaching UDP/2362 (magic 'DIGI'/'DVKT', any packet type) -- Digi device-server discovery/management traffic. The discovery request (0x0001) is read-only identity; the STATIC_NETCONFIG (0x0003), REBOOT (0x0005) and DHCP (0x0007) packet types are state-changing and worth distinguishing from an untrusted source."
+    patterns:
+      - context: request
+        regex: "^(DIGI|DVKT)\\x00[\\x01\\x03\\x05\\x07]"
+references:
+  - "Wire format: severach/addp (addp.pl, GPLv3), https://github.com/severach/addp -- magic DIGI, type 0x0001 discovery request, TLV response (0x01=MAC, 0x08=firmware, 0x0D=hardware name)."
+  - "Responder vendor-confirmed: Digi KB 'What ports are used with Digi's Device discovery protocols (ADDP and mDNS)?' (UDP 2362); Digi One/PortServer TS 2/4 User Guide 92000305_E."
+  - "https://www.cisa.gov/news-events/ics-advisories/icsa-26-188-07"
+description: >
+  Unauthenticated identity fingerprint for Digi device servers (PortServer TS, Digi One SP/IA, and
+  the wider Connect/ConnectPort family that speaks ADDP). A single read-only UDP query -- the Digi
+  Advanced Device Discovery Protocol discovery request (magic 'DIGI', type 0x0001, all-FF target MAC)
+  to port 2362, the discovery port Digi's own KB and user guides document -- returns a 'DIGI'+0x0002
+  reply whose TLV body carries the MAC, firmware and hardware name. Matching it identifies the device
+  as a Digi device server (FINGERPRINT_ONLY) for inventory and CVE correlation with the 2026 Digi
+  advisory (ICSA-26-188-07, tracked as a candidate record), and gives the existing vendor-gated Digi
+  default-credential checks a real identity source. Benign: only the discovery request is sent; the
+  ADDP netconfig/reboot/DHCP packet types are never sent, and no credential is submitted. No CVE --
+  asset identification, not a vulnerability.

@@ -1,0 +1,50 @@
+# Candidate stub — ICSA build-queue sweep 2026-12-24 (scripts/csaf_coverage_gap.py). NOT executable
+# (no `kind`). Digi International PortServer TS / Digi One SP / Digi One SP IA / Digi One IA device
+# servers, CISA ICSA-26-188-07 (released 2026-07-07), reported by nviCloud.
+#
+# WHY A CANDIDATE, NOT ARMED: both findings are exploit-requiring, not a served identity marker. The
+# new Digi ADDP identity probe (checks/digi_addp/, protocol_probe digi_addp_identity) now IDENTIFIES
+# these device servers on the network (ADDP reply carries the firmware string), but exploitation of
+# each CVE is state-changing / interaction-dependent and stays human-invoked.
+#
+# THE FINDING (2 CVEs; affected: PortServer TS / Digi One SP / Digi One SP IA / Digi One IA all at
+# firmware "<Firmware_2025"; Digi recommends migrating to Connect EZ / Connect EZ TS and, for
+# CVE-2026-12948, will NOT ship a firmware fix — approaching EOL). CVSS copied from the advisory,
+# never re-scored:
+#   CVE-2026-12352  CWE-863 incorrect authorization: an UNAUTHENTICATED attacker bypasses
+#                   authentication and reaches restricted resources on the device. CVSS3.1 5.9
+#                   AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N (CVSS4 8.2 AV:N/AC:H/AT:N/PR:N/UI:N).
+#   CVE-2026-12948  CWE-79 stored XSS in the web management interface: a remote AUTHENTICATED admin
+#                   injects script into system-configuration fields that runs in a later viewer's
+#                   browser. CVSS3.1 3.8 AV:N/AC:L/PR:H/UI:N/S:U/C:L/I:L/A:N (CVSS4 4.8 UI:P).
+# TO RE-ARM: neither is a FINGERPRINT_ONLY identity. CVE-2026-12352 is an auth-bypass whose
+# confirmation means actually reaching a protected resource (a state-touching probe, not benign
+# identity); CVE-2026-12948 needs an authenticated admin session + a stored-then-rendered payload.
+# Both stay standalone, human-invoked. The digi_addp_identity fingerprint already ships separately
+# for inventory/correlation; ADDP's firmware field could in principle gate an affected build once the
+# "<Firmware_2025" notation is resolved to concrete versions, but exploitation stays unarmed.
+
+check_id: candidate-digi-portserver-ts-digi-one-icsa-26-188-07
+protocol: digi_addp
+cve_id: CVE-2026-12352
+severity: "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N (5.9 MEDIUM) — CVE-2026-12352 per CISA ICSA-26-188-07; representative of 2 CVEs, see description. Scores copied from the advisory, never re-scored."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  protocol_probe: digi_addp_identity
+description: >
+  Digi International PortServer TS / Digi One SP / Digi One SP IA / Digi One IA device servers, CISA
+  ICSA-26-188-07: two web-interface vulnerabilities. CVE-2026-12352 (CWE-863): an unauthenticated
+  attacker bypasses authentication and reaches restricted resources. CVE-2026-12948 (CWE-79): a
+  stored XSS in the web management interface that a remote authenticated admin can plant in
+  system-configuration fields. Affected firmware "<Firmware_2025" across all four products; Digi
+  points users to Connect EZ / Connect EZ TS and will not fix CVE-2026-12948 (EOL). Candidate only —
+  both are exploit-requiring (an auth-bypass whose confirmation touches a protected resource; a
+  stored XSS needing an authenticated admin), not a served identity marker. The separate
+  digi_addp_identity fingerprint (ADDP, UDP 2362) identifies the device server safely for correlation.
+advisory_url: "https://www.cisa.gov/news-events/ics-advisories/icsa-26-188-07"
+references:
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-188-07"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-12352"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-12948"

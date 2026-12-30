@@ -1,0 +1,48 @@
+# Candidate stub — ICSA build-queue sweep 2026-12-23 (scripts/csaf_coverage_gap.py). NOT executable
+# (no `kind`). Delta Electronics DVP12SE PLC, CISA ICSA-26-181-07 (released 2026-06-30), reported by
+# Adm Bin Harbi (0xnoag), Corvo Security.
+#
+# WHY A CANDIDATE, NOT ARMED: the vulnerability is that the DVP12SE exposes Modbus TCP with no
+# authentication (Modbus has no auth by design), so "Modbus open on 502" is NOT a product identity and
+# NOT, by itself, a fingerprint. Arming a FINGERPRINT_ONLY identity check needs a DVP12SE-specific
+# served marker; the advisory gives none, and no DVP12SE firmware/device is in hand. Reading/writing
+# coils or registers to confirm the device is a state-changing (device_write) action -> standalone,
+# never auto-armed. No vendor fix exists yet (Delta "working on a fix"), so there is no fixed version
+# to version-gate against.
+#
+# THE FINDING (all versions affected; no fix yet):
+#   CVE-2026-12819  CWE-306 missing auth for critical function: unauthenticated Modbus TCP read/write
+#                   of coils, holding registers, operational memory, relay states, process control.
+#                   CVSS3.1 9.8, AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H. Port not stated for this CVE.
+#   CVE-2026-12818  CWE-770 resource exhaustion: no throttling on the Modbus service; a remote flood
+#                   of raw/malformed packets DoSes it. Port TCP/502 (stated). CVSS3.1 9.8, same vector.
+# CISA workarounds: enable the PLC IP filter (trusted HMI/SCADA IPs only), enable PLC password
+# protection, isolate on an OT segment behind a firewall + VPN.
+# TO RE-ARM (identity only): confirm a DVP12SE identity marker on Modbus — e.g. a Modbus Encapsulated
+# Interface Read Device Identification (function 43 / MEI 14) response carrying a Delta/DVP vendor or
+# product string, IF the DVP12SE answers it — from firmware or a lab unit. The unauth read/write and
+# flood PoCs stay standalone scripts.
+
+check_id: candidate-delta-dvp12se-modbus-unauth-icsa-26-181-07
+protocol: modbus
+cve_id: CVE-2026-12819
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (9.8 CRITICAL) — CVE-2026-12819 per CISA ICSA-26-181-07; CVE-2026-12818 (DoS) is the same vector. Scores copied from the advisory, never re-scored."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "Delta Electronics"
+  product: "DVP12SE PLC"
+description: >
+  Delta Electronics DVP12SE PLC, CISA ICSA-26-181-07: unauthenticated Modbus TCP access allowing
+  read/write of coils, registers and process-control functions (CVE-2026-12819) and an unthrottled
+  Modbus service vulnerable to a packet-flood DoS on TCP/502 (CVE-2026-12818). All versions affected;
+  no vendor fix yet. Candidate only: "Modbus open on 502" is not a product identity, no DVP12SE-
+  specific served marker is confirmed, and read/write confirmation would be a device-write action
+  (standalone, not auto-armed).
+advisory_url: "https://www.cisa.gov/news-events/ics-advisories/icsa-26-181-07"
+references:
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-181-07"
+- "https://www.deltaww.com/en-US/service-support/product-cybersecurity/advisory"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-12819"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-12818"

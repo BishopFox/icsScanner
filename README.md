@@ -173,5 +173,16 @@ python3 icsscanner.py discover sniff --pcap plant-span.pcap --cve --push-malcolm
 
 ## Environment
 
-Same WSL2/OneDrive setup as every project in this directory — see `03-STYLE-AND-DECISIONS.md` and
-the memory files `feedback_python_pip.md`, `feedback_live_hardware_testing.md`.
+Linux (WSL2 is fine), Python 3.10+. Install into a virtualenv — the system Python is usually
+externally managed (PEP 668), which blocks a direct `pip install`, and the base interpreter may
+not ship `pip` at all:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[full]"          # editable install + all per-check protocol libraries
+```
+
+The core install needs only `pyyaml`, `keyring`, `keyrings.cryptfile` and `scapy`; the `[full]`
+extra adds the per-check protocol libraries (`asyncua`, `paramiko`, `pymssql`, `paho-mqtt`,
+`python-socketio`). Checks and probes whose optional library is missing fail closed rather than
+crash. `CONTRIBUTING.md` has the full development setup, the test runner, and the release process.

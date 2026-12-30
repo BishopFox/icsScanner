@@ -1,0 +1,68 @@
+# Yaskawa MP-series machine-controller web-interface identity fingerprint. Unauthenticated landing
+# page, read-only (single GET /), FINGERPRINT_ONLY. Firmware-confirmed 2026-12-23 from the official
+# package MP2300Siec_firmware_3-2-0-175.zip (firmware.xml: "MP23XXiec firmware v3.2.0") -> package.zip
+# -> firmware/webfiles/{WebArchive_v3.zip, iMCWeb.zip}. The controller's embedded web server deploys
+# index.html as its web root with a Yaskawa product-stamped title:
+#   modern (WebArchive_v3): <!--(c)2014-2016 Yaskawa America, Inc.--> <title>MP Series Controller Web Interface</title>
+#   classic (iMCWeb):       <title>MP Series Controller Classic Web Interface</title>
+# and ships images/logo_yaskawa.png. "MP Series Controller ... Web Interface" is Yaskawa's own
+# MP-series (MP2300Siec / MP2310 / MP3300) motion-controller web-UI title.
+#
+# AUTH POSTURE: the landing page is the server's web root entry; per-operation access control is
+# enforced inside the app (the classic UI ships v1/denied.html for privileged operations), so GET /
+# returns the landing shell without HTTP auth. This check never issues any operation request (servo
+# parameter update, firmware update, reboot, project archive) -- those are the app's authenticated
+# actions, not touched here. If a given unit does gate / behind auth, the GET simply returns non-200
+# and the fingerprint does not match (safe failure).
+#
+# Identity only: it reports that the device IS a Yaskawa MP-series controller, no cve_id.
+check_id: http-yaskawa-mp-series-web-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Yaskawa"
+  product: "MP-series machine controller web interface (MP2300Siec / MP23xxiec; MP2310 / MP3300 family)"
+params:
+  path: "/"
+  body_regex: '<title>MP Series Controller( Classic)? Web Interface</title>'
+  success_status: 200
+  https: false
+  default_port: 80
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response from a Yaskawa MP-series controller web root: the landing title 'MP Series Controller Web Interface' (modern) or 'MP Series Controller Classic Web Interface' (legacy), or the Yaskawa America copyright stamped in the modern root. Both titles are firmware-confirmed verbatim in the MP23XXiec webfiles package."
+    match: any
+    patterns:
+      - context: response
+        regex: '<title>MP Series Controller( Classic)? Web Interface</title>'
+      - context: response
+        regex: 'Yaskawa America, Inc\. All Rights'
+  broad:
+    description: "Any HTTP response carrying the Yaskawa MP-series web-UI product string or logo -- Yaskawa MP-series device-identification class."
+    match: any
+    patterns:
+      - context: response
+        regex: 'MP Series Controller'
+      - context: response
+        regex: 'logo_yaskawa'
+references:
+  - "Firmware-confirmed 2026-12-23: Yaskawa official package MP2300Siec_firmware_3-2-0-175.zip (firmware.xml 'MP23XXiec firmware v3.2.0') -> package.zip -> firmware/webfiles/WebArchive_v3.zip (index.html: <title>MP Series Controller Web Interface</title> + 'Yaskawa America, Inc.' copyright, images/logo_yaskawa.png) and iMCWeb.zip (index.html: <title>MP Series Controller Classic Web Interface</title>; v1/index.html: <title>Yaskawa MP Series Controller</title>; v1/denied.html for privileged ops)."
+  - "Separate Yaskawa product research records (different devices): checks/candidates/yaskawa-ic9200-wbm-admin-printed-password.yaml, checks/candidates/yaskawa-v1000-ethernetip-config-tab-password.yaml"
+description: >
+  Unauthenticated identity fingerprint for Yaskawa MP-series machine controllers (MP2300Siec and the
+  MP23xxiec / MP3300 family). A single read-only GET / returns the controller's web-interface landing
+  page, whose title is 'MP Series Controller Web Interface' (modern WebArchive UI) or 'MP Series
+  Controller Classic Web Interface' (legacy iMCWeb UI), both firmware-confirmed; matching identifies
+  the device as a Yaskawa MP-series controller (FINGERPRINT_ONLY) for inventory. Benign: only the
+  landing shell is fetched, read-only; per-operation access control is enforced in-app (the UI ships a
+  denied.html for privileged operations), and no controller operation is issued. No cve_id: device
+  identity is not a vulnerability. HTTP/80.

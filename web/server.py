@@ -34,6 +34,7 @@ from urllib.parse import parse_qs, urlparse
 import yaml
 
 import icsscanner
+from core.content import resolve_checks_dir
 from core.credential_list import build_credential_entries
 from core.not_automatable_list import build_not_automatable_entries
 from core.out_of_scope_list import build_out_of_scope_entries
@@ -50,8 +51,27 @@ from core.target import (
     load_target_inventory,
 )
 
-CHECKS_DIR = Path(__file__).resolve().parent.parent / "checks"
+# Runtime-resolved: an installed content pack or $ICSSCANNER_CONTENT_DIR override, else the in-tree
+# checks/ (unchanged default). Resolved once at import, matching the cached-registry lifetime below.
+CHECKS_DIR = resolve_checks_dir()
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+_REGISTRY = None
+_REGISTRY_LOCK = threading.Lock()
+
+
+def _get_registry() -> "CheckRegistry":
+    """Load the check registry once and reuse it. The corpus is read-only at runtime but large
+    (hundreds of YAML files, several seconds to parse), and this handler used to reload it on every
+    request; as the corpus grew that per-request parse pushed API latency past clients' timeouts.
+    Load it lazily under a lock on first use and cache it. run_server() prewarms it before serving so
+    the cost is paid at startup, off the request path."""
+    global _REGISTRY
+    if _REGISTRY is None:
+        with _REGISTRY_LOCK:
+            if _REGISTRY is None:
+                _REGISTRY = CheckRegistry(CHECKS_DIR).load()
+    return _REGISTRY
 
 _STATIC_CONTENT_TYPES = {
     ".woff2": "font/woff2",
@@ -390,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/checks":
-            registry = CheckRegistry(CHECKS_DIR).load()
+            registry = _get_registry()
             payload = [
                 {
                     "check_id": c.metadata.check_id,
@@ -413,7 +433,7 @@ class Handler(BaseHTTPRequestHandler):
             # unlock mechanism is entered locally (front-panel keypad, HMI touchscreen, hardware
             # reset switch) and can therefore never become a network check. No probing capability
             # is exposed here; this endpoint only ever reads static YAML.
-            registry = CheckRegistry(CHECKS_DIR).load()
+            registry = _get_registry()
             payload = [
                 {
                     "check_id": c.check_id,
@@ -433,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
             # Read-only reference data for the Credentials tab — every known default credential
             # across the whole registry, re-presented from data already public in checks/**/*.yaml.
             # No probing capability is exposed here; this endpoint only ever reads static YAML.
-            registry = CheckRegistry(CHECKS_DIR).load()
+            registry = _get_registry()
             self._send_json(200, build_credential_entries(registry.checks()))
             return
 
@@ -442,7 +462,7 @@ class Handler(BaseHTTPRequestHandler):
             # default credentials that cannot become an automated check (form-login field names
             # unknown, derived/architectural mismatch, proprietary protocol with no executor, wireless/
             # out of scope). No probing capability; only reads static candidate YAML.
-            registry = CheckRegistry(CHECKS_DIR).load()
+            registry = _get_registry()
             self._send_json(200, build_not_automatable_entries(registry))
             return
 
@@ -451,7 +471,7 @@ class Handler(BaseHTTPRequestHandler):
             # never become a network-device check: the vulnerable component is PC/engineering/design
             # software (category client-software), or the attack vector is local/physical with no
             # network path (local-only). No probing capability; only reads static candidate YAML.
-            registry = CheckRegistry(CHECKS_DIR).load()
+            registry = _get_registry()
             self._send_json(200, build_out_of_scope_entries(registry))
             return
 
@@ -468,7 +488,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/discover-jobs/") and path.rsplit("/", 1)[-1] in (
-                "report.html", "report.csv", "report.sarif"):
+                "report.html", "report.csv", "report.sarif", "report.ocsf.json", "report.pdf",
+                "detections.sarif", "detections.ocsf.json"):
             fmt = path.rsplit("/", 1)[-1]
             job_id = path[len("/api/discover-jobs/"): -len("/" + fmt)]
             job = DISCOVERY_JOBS.get(job_id)
@@ -476,18 +497,29 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "no downloadable report for this discovery job"})
                 return
             reporter = ScanReporter(str(Path(job.log_path).parent))
-            # html/csv download the device inventory; sarif is a findings format (SARIF 2.1.0), so it
-            # renders the CVE findings — a job with no findings returns a clean 404, not an empty file.
+            # html/csv/pdf download the device inventory. report.sarif/ocsf render CVE check findings;
+            # detections.sarif/ocsf render the observed-activity detections (OCSF Detection Finding).
+            # Each findings-style format returns a clean 404 when its evidence set is empty — a passive
+            # capture commonly has detections but no CVE findings, or vice versa, not an empty file.
             writers = {
                 "report.html": (reporter.to_discovery_html, "text/html; charset=utf-8"),
                 "report.csv": (reporter.to_discovery_csv, "text/csv"),
                 "report.sarif": (reporter.to_sarif, "application/sarif+json"),
+                "report.ocsf.json": (reporter.to_ocsf, "application/json"),
+                "report.pdf": (reporter.to_discovery_pdf, "application/pdf"),
+                "detections.sarif": (reporter.to_detections_sarif, "application/sarif+json"),
+                "detections.ocsf.json": (reporter.to_detections_ocsf, "application/json"),
             }
             writer, ctype = writers[fmt]
             try:
                 out_path = writer(log_path=Path(job.log_path))
             except ValueError as e:
                 self._send_json(404, {"error": str(e)})
+                return
+            except RuntimeError as e:
+                # to_discovery_pdf with no renderer installed on the server (same posture as the
+                # scan-report PDF path): the data exists, the server lacks the capability -> 501.
+                self._send_json(501, {"error": str(e)})
                 return
             out_body = out_path.read_bytes()
             self.send_response(200)
@@ -539,7 +571,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 return
 
-            if rest.rsplit("/", 1)[-1] in ("report.html", "report.csv", "report.sarif"):
+            if rest.rsplit("/", 1)[-1] in ("report.html", "report.csv", "report.sarif",
+                                           "report.ocsf.json", "report.pdf"):
                 fmt = rest.rsplit("/", 1)[-1]
                 job = JOBS.get(rest[: -len("/" + fmt)])
                 if job is None:
@@ -558,12 +591,19 @@ class Handler(BaseHTTPRequestHandler):
                     "report.html": (reporter.to_html, "text/html; charset=utf-8"),
                     "report.csv": (reporter.to_csv, "text/csv"),
                     "report.sarif": (reporter.to_sarif, "application/sarif+json"),
+                    "report.ocsf.json": (reporter.to_ocsf, "application/json"),
+                    "report.pdf": (reporter.to_pdf, "application/pdf"),
                 }
                 writer, ctype = writers[fmt]
                 try:
                     out_path = writer(log_path=Path(job.log_path), include_evidence=include_evidence)
                 except ValueError as e:
                     self._send_json(404, {"error": str(e)})
+                    return
+                except RuntimeError as e:
+                    # to_pdf with no renderer installed on the server: not a 404 (the data exists),
+                    # it is a server capability gap. 501 Not Implemented with the guidance message.
+                    self._send_json(501, {"error": str(e)})
                     return
                 # Regenerated on each request (overwrites the same derived file) — the log
                 # itself is the durable artifact, the report is cheap to rebuild, not cached.
@@ -687,7 +727,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             Path(tmp_path).unlink(missing_ok=True)
 
-        registry = CheckRegistry(CHECKS_DIR).load()
+        registry = _get_registry()
         checks = icsscanner.select_checks(registry, policy)
 
         if not targets:
@@ -715,6 +755,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def run_server(host: str = "127.0.0.1", port: int = 8807) -> None:
+    _get_registry()  # parse the check corpus once at startup, off the request path
     server = ThreadingHTTPServer((host, port), Handler)
     print(f"[web] icsScanner web UI listening on http://{host}:{port}/")
     try:

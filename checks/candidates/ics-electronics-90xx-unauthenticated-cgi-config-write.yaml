@@ -116,6 +116,29 @@ disclosure_status: public
 confidence: high
 fingerprint_precondition:
   vendor: "ICS Electronics"
+# detection_hints added 2026-12-22: detection-only, the candidate stays unarmed (no `kind`). These
+# generate IDS/SIEM rules for the attack (an unauthenticated /cgi config write) without building the
+# destructive active check, which still needs the user's build go-ahead per the note above. The /cgi
+# write is the same request whether an admin or an attacker issues it, but a device-config write is a
+# rare, security-relevant event rather than routine engineering traffic, so flagging it is correct.
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0836  # Modify Parameter
+  analytic_story: "ICS Unauthorized Configuration Change"
+  narrow:
+    description: "An unauthenticated HTTP configuration write to a 90xx gateway: GET /cgi carrying the device's own distinctive config field names (socketport/gpibaddr/rawena/echoena), which config.html's form submits with no auth field of any kind"
+    match: all
+    patterns:
+      - context: request
+        regex: "GET /cgi\\?"
+      - context: request
+        regex: "(socketport|gpibaddr|rawena|echoena)="
+  broad:
+    description: "Any request to a 90xx gateway's /cgi configuration endpoint -- the vulnerability class (no authentication gates a network/serial config write), not one specific parameter set"
+    patterns:
+      - context: request
+        regex: "GET /cgi\\?"
 references:
   - "https://www.icselect.com/vxi11_install9.html"
   - "https://www.icselect.com/pc_files/ICS_9006R4_Aupdate.zip — official 9006 (Ethernet-to-Serial) firmware update package, extracted and read directly (config.html/confirm.html/ReadMe.txt)"

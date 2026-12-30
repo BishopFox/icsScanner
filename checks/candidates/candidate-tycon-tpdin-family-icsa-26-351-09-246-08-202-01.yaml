@@ -1,0 +1,75 @@
+# Candidate stub — ICSA build-queue sweep 2026-12-24 (scripts/csaf_coverage_gap.py). NOT executable
+# (no `kind`). Tycon Systems TPDIN family (PoE / remote power controllers with a web UI).
+# CONSOLIDATED across the three 2026 CISA advisories for this recurring vendor:
+#   ICSA-26-351-09  TPDIN-SC48-20 V3  (<3.2.0; fixed 3.2.0)        — 6 CVEs
+#   ICSA-26-246-08  TPDIN-Monitor-WEB3 (<=2.2.9; fixed 2.4.2)      — 3 CVEs
+#   ICSA-26-202-01  TPDIN-Monitor-WEB2 (<2.4.5; fixed 2.4.5)       — 2 CVEs
+#
+# WHY A CANDIDATE, NOT ARMED: no served identity marker is in hand (no HTTP banner/title, no ports in
+# any advisory; no Tycon firmware in the ingest), so the FINGERPRINT_ONLY bar is unmet. The findings
+# are unauthenticated admin control, hard-coded credentials/keys, CSRF, and a no-login web UI — all
+# state-changing or credential/exploit-dependent, which stay human-invoked even once a marker exists.
+#
+# THE FINDINGS (11 CVEs; CVSS copied from the advisories, never re-scored). Notable:
+#   TPDIN-SC48-20 V3 (ICSA-26-351-09):
+#     CVE-2026-149932 CWE-306 missing auth on admin functions (relays/reset/config read): CVSS3.1 10.0
+#                     AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H (CVSS4 9.9). UNAUTH.
+#     CVE-2026-149933 CWE-347 firmware authenticity by checksum/hash not signature: 10.0 (CVSS4 9.9).
+#     CVE-2026-149934 CWE-798 hard-coded Telnet + SNMP creds (Telnet on by default, SNMP can't be
+#                     disabled, survive factory reset): 10.0 (CVSS4 9.9). UNAUTH.
+#     CVE-2026-149935 CWE-352 CSRF (reset/reboot/relay/log-clear): 9.3 (UI:R). CVE-2026-149936 CWE-306
+#                     empty SNMP write community accepted -> port power control: 9.1 (CVSS4 9.3).
+#     CVE-2026-149937 CWE-321 HTTPS uses the public wolfSSL sample cert/key: 6.8 (AC:H, UI:R).
+#   TPDIN-Monitor-WEB3 (ICSA-26-246-08):
+#     CVE-2026-82712  CWE-352 CSRF: 8.8 (UI:R). CVE-2026-82684 CWE-862 missing authz -> extract
+#                     creds/config/flash: 8.1 (PR:L). CVE-2026-77847 CWE-798 hard-coded cred: 6.5 (AV:A).
+#   TPDIN-Monitor-WEB2 (ICSA-26-202-01):
+#     CVE-2026-61884  CWE-306 unconfigured unit serves the web UI with NO login (HTTP only) -> full
+#                     control: CVSS3.1 9.8 AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (CVSS4 9.3). UNAUTH.
+#     CVE-2026-55985  CWE-312 cleartext stored creds shown on a config page: 4.3 (PR:L).
+# IDENTITY MARKER FOUND + ARMED 2026-12-24: a firmware sidecar sweep of the Tycon firmware ingest
+# (lab-notes/tycon-firmware-sweep-2026-12-24.md) produced a served marker — the TPDIN devices answer
+# the Microchip "Announce" discovery protocol on UDP 30303 with their model name
+# (TPDIN-SC48-20-V3 / TPDIN-Monitor-WEB2 / TPDIN-Monitor-WEB3, all firmware-confirmed). A read-only
+# identity fingerprint now ships: checks/tycon/tycon-tpdin-announce-identity-fingerprint.yaml
+# (protocol_probe tycon_tpdin_identity). THIS candidate stays a candidate: the vulns themselves —
+# unauth admin control, hard-coded Telnet/SNMP creds, CSRF, the no-login web UI (CVE-2026-61884), the
+# public wolfSSL sample HTTPS key — are state-changing or credential-dependent and remain
+# human-invoked, never auto-armed. The identity fingerprint enables inventory + correlation to these
+# CVEs; it does not test them. (Firmware also corroborated CVE-2026-149937: the wolfSSL EXAMPLE server
+# certificate DN O=Sawtooth/OU=Consulting/CN=www.wolfssl.com is embedded in WEB2 v2.4.4 and
+# SC48-20-V3 v3.1.1 — evidence only, not built.)
+
+check_id: candidate-tycon-tpdin-family-icsa-26-351-09-246-08-202-01
+protocol: http
+cve_id: CVE-2026-149932
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H (10.0 CRITICAL) — CVE-2026-149932 per CISA ICSA-26-351-09; representative of 11 CVEs across 3 advisories, see description. Scores copied from the advisories, never re-scored."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  version:
+    fixed: "3.2.0"
+  vendor: "Tycon Systems"
+  product: "TPDIN family PoE / remote power controller (SC48-20 V3, Monitor-WEB3, Monitor-WEB2)"
+description: >
+  Tycon Systems TPDIN PoE / remote power controllers, consolidated across CISA ICSA-26-351-09
+  (TPDIN-SC48-20 V3, <3.2.0), ICSA-26-246-08 (TPDIN-Monitor-WEB3, <=2.2.9) and ICSA-26-202-01
+  (TPDIN-Monitor-WEB2, <2.4.5): eleven vulnerabilities including unauthenticated admin control of
+  relays/reset/config (CVE-2026-149932, 10.0), hard-coded Telnet/SNMP credentials that survive
+  factory reset (CVE-2026-149934), firmware accepted on checksum not signature (CVE-2026-149933), a
+  no-login web UI on an unconfigured unit giving full control (CVE-2026-61884, 9.8), CSRF against the
+  admin interface (CVE-2026-149935, CVE-2026-82712), missing authorization (CVE-2026-82684), an
+  empty-SNMP-write-community acceptance (CVE-2026-149936), a public wolfSSL sample HTTPS key
+  (CVE-2026-149937), hard-coded credential (CVE-2026-77847), and cleartext stored credentials
+  (CVE-2026-55985). Fixed: SC48-20 V3 3.2.0, Monitor-WEB3 2.4.2, Monitor-WEB2 2.4.5. Candidate only —
+  no served identity marker confirmed (no HTTP/port marker in the advisories, no firmware in the
+  ingest), and the exploitation paths are state-changing / credential-dependent, kept out of any
+  auto-armed check by project convention.
+advisory_url: "https://www.cisa.gov/news-events/ics-advisories/icsa-26-351-09"
+references:
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-351-09"
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-246-08"
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-202-01"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-149932"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-61884"

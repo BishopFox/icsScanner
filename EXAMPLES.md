@@ -97,3 +97,20 @@ devices already observed — never a blind sweep:
 python3 icsscanner.py discover sniff --pcap examples/ics-sample.pcap --emit-targets targets.yaml
 python3 icsscanner.py --inventory targets.yaml      # safe mode, only the devices passive saw
 ```
+
+## 5. Flag deviations against a communication baseline
+
+Learn a per-asset communication profile from a quiet reference capture, then flag what departs from it
+in later traffic: a new talker, a new service port, off-hours activity, a rate spike.
+
+```bash
+# Learn once, from traffic you consider normal for the segment.
+python3 icsscanner.py discover sniff --pcap reference.pcap --learn-comm-baseline plant.json
+
+# Monitor: deviations show up in the "Observed activity" section and the JSONL log.
+python3 icsscanner.py discover sniff --pcap monitor.pcap --comm-baseline plant.json
+```
+
+Re-evaluating the same capture you learned from reports nothing, which is the check that the baseline
+is not firing on normal traffic. See "Baselining and anomaly detection" in 04-USAGE-GUIDE.md for the
+caveats, and LIMITATIONS.md for what a deviation does and does not claim.

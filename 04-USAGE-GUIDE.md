@@ -306,6 +306,54 @@ write. `read_identities()` pulls NetBox-enriched `device.manufacturer` / `device
 connected-environment option; the on-disk `discover sniff --zeek-logs` ingest stays the default where
 there is no live Malcolm to reach.
 
+## Baselining and anomaly detection
+
+`discover sniff` can compare a run against a saved baseline at the inventory level and at the flow
+level. Both comparisons are zero-transmit and deterministic: a plain difference against what was
+recorded before, with no learned statistical model.
+
+The inventory baseline (`--save-baseline FILE` / `--baseline FILE`) snapshots the asset inventory and,
+on a later run, flags what changed: a new device, a MAC that moved to a known IP (possible ARP spoofing
+or a device swap), a known asset speaking a protocol it had not spoken before, a new segment.
+
+The communication baseline (`--learn-comm-baseline FILE` / `--comm-baseline FILE`) works at the flow
+level, which the inventory baseline does not see. Learn mode records, per asset, the peers that
+contacted it, the service ports, the hours of day it was active, and a packet-rate band. Monitor mode
+loads that baseline and flags deviations from it: a new talker to a known asset, a new service port,
+activity in an hour the asset was never active in, and a packet-rate spike past the learned band. When
+the native matcher is armed in the same run (`--detections`), the baseline also records which control
+commands each asset received (writes, mode changes, program or firmware downloads, restarts), so monitor
+mode can flag a control command an asset never received in the reference window.
+
+```bash
+# Learn from a quiet, representative reference capture (or a live SPAN window).
+python3 icsscanner.py discover sniff --pcap reference.pcap --learn-comm-baseline plant.json
+
+# Later, flag deviations in a monitor capture against that baseline.
+python3 icsscanner.py discover sniff --pcap monitor.pcap --comm-baseline plant.json
+
+# Add --detections on both runs for the command-level signal (never-seen control commands).
+python3 icsscanner.py discover sniff --pcap reference.pcap --detections --learn-comm-baseline plant.json
+python3 icsscanner.py discover sniff --pcap monitor.pcap  --detections --comm-baseline plant.json
+```
+
+Deviations print in the "Observed activity" section next to the native detections and are written to
+the JSONL log. Treat them as anomaly indicators rather than confirmed compromise: a new talker can be a
+laptop an engineer plugged in, a rate spike can be a scheduled firmware pull. Correlate before acting.
+
+Learn on a stable segment whose host set has settled. A baseline learned from one capture and evaluated
+against a different segment reports nearly every flow as new, which is noise, so re-baseline after a
+planned change instead of carrying an old profile forward. Only assets already in the baseline are
+evaluated; a brand-new asset is the inventory baseline's responsibility and is reported there, not
+duplicated here.
+
+A flow-level deviation (new talker, new service, off-hours, rate spike) carries no ATT&CK-for-ICS id,
+because it is an indicator and not a named adversary technique. The command-level signal does carry one:
+it is the ATT&CK id of the detection check that decoded the command, read from the match rather than
+guessed. That signal needs `--detections` on both the learn run and the monitor run. A baseline learned
+without it records no commands, so a later monitor run that does have detection reports no false
+never-seen-command flags against it.
+
 ## Known limitations (real gaps, not hidden)
 
 - **The version-gate corpus is sparse.** Version-range matching is built and wired

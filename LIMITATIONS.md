@@ -51,6 +51,17 @@ observed segment during the capture window is not seen, and a protocol that is p
 the parsers in COVERAGE.md is not identified. Passive identification is bounded by the traffic, not
 by the full device population.
 
+## A baseline deviation is an indicator to review
+
+The communication baseline (`discover sniff --comm-baseline`) flags a flow that departs from a learned
+profile: a new talker, a new service port, off-hours activity, a packet-rate spike. A departure is an
+anomaly to review before drawing any conclusion, and it is meaningful only against a baseline learned
+on a stable segment. Churn in the host set, or a one-off reference capture, produces new-flow reports
+that carry no information. The flagged deviations have no ATT&CK-for-ICS technique id, and there is no
+never-seen function/command signal yet. Both wait on a per-packet command decoder that reads the
+specific engineering or control operation inside a frame, which the identity parsers skip. Until then
+the baseline shows who talked and on which port, and says nothing about what was commanded.
+
 ## "Tested" is not "validated against hardware"
 
 In COVERAGE.md, a probe or parser marked tested has its parse logic pinned by a unit test against a

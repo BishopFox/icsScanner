@@ -1,0 +1,60 @@
+# Candidate stub -- detection-only, NOT executable (no `kind`, no fingerprint_precondition, no
+# probe). Carries `detection_hints:` for detection-gen only, per the "CANDIDATES WITH HINTS"
+# convention in detection-gen/core/check_loader.py. No active probe exists or is planned: forcing a
+# device into listen-only mode or restarting its communications is a denial action against live
+# equipment, outside this project's safety posture.
+#
+# Protocol-level characteristic of Modbus itself. Function code 0x08 (Diagnostics) subfunction
+# 0x0004 Force Listen Only Mode makes the device stop responding (it processes nothing further until
+# a restart); subfunction 0x0001 Restart Communications Option reinitializes the comms port. Neither
+# is authenticated. The MODBUS Application Protocol Specification V1.1b3 scopes FC 0x08 to serial
+# lines, but some TCP devices implement it; Tenable's Nessus Network Monitor ships dedicated
+# detections for both (NNM plugins 40 "Restart Communications" and 41 "Force Listen Mode"), which
+# corroborates that these reach real devices over the network.
+#
+# Byte-pattern derivation: Modbus/TCP ADU = 7-byte MBAP (Protocol Id 0x0000 at offset 2-3) + PDU.
+# Function code 0x08 at offset 7, then the 2-byte subfunction at offset 8-9 (0x0004 force listen,
+# 0x0001 restart comms). Modbus has no magic bytes, so the pattern anchors the whole ADU at the
+# payload start (\A) -- where a Modbus/TCP request begins -- pins the MBAP Length field (high byte
+# 0x00 at offset 4, low byte >= 0x06 at offset 5), then requires Protocol Id 0x0000 and the FC 0x08
+# + subfunction bytes, rather than relying on the weak 0x0000 marker alone.
+
+check_id: candidate-modbus-diagnostics-restart-listen-only
+protocol: modbus
+disclosure_status: public
+destructive: false
+confidence: high
+severity: >-
+  Medium (protocol-level unauthenticated availability control; no per-vendor CVE). Force Listen Only
+  silences the device until a restart; Restart Communications reinitializes its port. Impact is
+  availability, not process manipulation; severity is the exposure's, not a verdict on any observed packet.
+description: >
+  Modbus Diagnostics (FC 0x08) subfunction 0x0004 Force Listen Only Mode and 0x0001 Restart
+  Communications Option let an unauthenticated host silence or reset a device's Modbus communications.
+  Detection-only: no active probe exists or is planned, since either request is a denial action
+  against live equipment.
+detection_hints:
+  transport: tcp
+  app_protocol: modbus
+  mitre_attack_id: T0816
+  analytic_story: "ICS Denial of Service"
+  narrow:
+    description: >-
+      A Modbus/TCP Force Listen Only Mode request (FC 0x08, subfunction 0x0004): MBAP Protocol Id
+      0x0000 at offset 2-3, then 0x08 0x00 0x04 at offset 7. The device stops responding until a
+      Restart Communications request.
+    patterns:
+      - context: request
+        regex: '\A[\x00-\xff]{2}\x00\x00\x00[\x06-\xff][\x00-\xff]\x08\x00\x04'
+  broad:
+    description: >-
+      A Modbus Diagnostics availability-control request: Force Listen Only Mode (subfunction 0x0004)
+      or Restart Communications Option (subfunction 0x0001). The exposure class for FC 0x08
+      availability control. See also MITRE T0814 (Denial of Service) for the listen-only effect.
+    patterns:
+      - context: request
+        regex: '\A[\x00-\xff]{2}\x00\x00\x00[\x06-\xff][\x00-\xff]\x08\x00[\x01\x04]'
+references:
+  - "MODBUS Application Protocol Specification V1.1b3, modbus.org, section 6.8 Diagnostics (subfunctions 0x0001, 0x0004)"
+  - "Tenable Nessus Network Monitor plugins 40 (Restart Communications) and 41 (Force Listen Mode)"
+  - "MITRE ATT&CK for ICS T0816 - Device Restart/Shutdown; T0814 - Denial of Service"
