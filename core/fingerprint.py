@@ -315,6 +315,34 @@ _BACNET_VENDOR_TABLE: dict[int, str] = {
 }
 
 
+# ── PROFINET (PNO) Vendor ID table ────────────────────────────────────────────
+# PROFINET vendor IDs are assigned by PI (PROFIBUS & PROFINET International). No public offline
+# registry ships here, so this table holds only IDs confirmed from a vendor's own GSDML during a
+# firmware/ingest sweep. Extend it as more are confirmed; never guess.
+_PROFINET_VENDOR_TABLE: dict[int, str] = {
+    # Vendor-authored GSDML "Gsdml-V2.42-xinje-XSF5-20240722.xml" (VendorID 0x02CC, VendorName
+    # "XINJE") from the Xinje XSF5 slice-controller firmware; see
+    # lab-notes/xinje-firmware-sweep-2026-12-25.md.
+    0x02CC: "Xinje",
+}
+
+
+# ── HART manufacturer identification codes (FieldComm Common Tables, Table 8) ─────────────────────
+# Source: FieldComm Group "Current List of HART Manufacturer ID Codes" and the HART Common Tables
+# Specification (HCF_SPEC-183 / FCG TS20183, Rev 27.0, 2023-04-05). The code is the 2-byte
+# manufacturer identification number returned in HART Command 0 (Read Unique Identifier). Only
+# codes confirmed against a named public source are listed, so an unmapped code stays "unknown"
+# rather than being guessed. See lab-notes/azbil-ingest-triage-2026-12-26.md.
+_HART_VENDOR_TABLE: dict[int, str] = {
+    0x0013: "Fisher Controls",                        # Fisher FIELDVUE HART field device spec
+    0x002A: "Siemens",                                # Siemens SITRANS LT500 HART data spec
+    0x0036: "Azbil Corporation",                      # FieldComm list + registered SVP-V2/AVP307; former Yamatake
+    0x00B0: "Phoenix Contact",                        # nmap hartip-info.nse manufacturerName table
+    0x00B6: "Satron Instruments",                     # FCG TS20183 Rev 27.0 excerpt
+    0x00F9: "FieldComm Group",                        # FCG TS20183 Rev 27.0 excerpt
+}
+
+
 # ── Lookup helpers ────────────────────────────────────────────────────────────
 
 def lookup_oui(mac: str) -> str:
@@ -366,6 +394,23 @@ def lookup_odva_vendor(vendor_id: int) -> str:
 
 def lookup_bacnet_vendor(vendor_id: int) -> str:
     return _BACNET_VENDOR_TABLE.get(vendor_id, f"bacnet_vendor_{vendor_id}")
+
+
+def lookup_profinet_vendor(vendor_id: Optional[int]) -> Optional[str]:
+    """Return the PI/PNO vendor name for a PROFINET vendor ID, or None when it is not in the confirmed
+    table -- callers keep their 'unknown' default rather than guess a name from an unregistered id."""
+    if vendor_id is None:
+        return None
+    return _PROFINET_VENDOR_TABLE.get(vendor_id)
+
+
+def lookup_hart_vendor(manufacturer_id: Optional[int]) -> Optional[str]:
+    """Return the HART manufacturer name for a Command-0 manufacturer identification code, or None
+    when it is not in the sourced table -- callers keep their 'unknown' default rather than guess a
+    name from an unregistered code."""
+    if manufacturer_id is None:
+        return None
+    return _HART_VENDOR_TABLE.get(manufacturer_id)
 
 
 # ── Passive: ARP cache reader ─────────────────────────────────────────────────
@@ -910,6 +955,92 @@ def probe_codesys_gateway(host: str, port: int = 11740, timeout: float = 5.0) ->
         confidence="low", method="codesys_gateway_port_open",
         extra={"protocol": "codesys_v3", "port": port,
                "note": "TCP 11740 open = CmpBlkDrvTcp gateway likely; banner-less, grammar not RE'd"},
+    )
+
+
+# ── CODESYS V2 runtime (TCP 1200/2455) active identify probe ─────────────────
+# Added 2026-12-26. CODESYS V2 (the 3S runtime 2.3.x) is a different protocol on a different port
+# from V3: the V3 paths (core/discovery.py codesys_v3_broadcast_scan, probe_codesys_gateway above)
+# never reach a V2 runtime. Unlike the banner-less V3 gateway, V2 answers a specific query, so this
+# is a real protocol exchange, not a bare-port heuristic. Wire format sourced from Digital Bond
+# Redpoint codesys-v2-discover.nse (Stephen Hilt, "Same as Nmap" license), the V2 analog of the
+# rapid7 codesys3.lua the V3 name request was ported from. See
+# lab-notes/codesys-v2-fingerprint-research-2026-12-26.md.
+#
+# The 7-byte query draws a reply whose first byte is 0xBB and which carries NUL-terminated
+# OS-name / OS-type / product-type strings at 0-based offsets 64 / 96 / 128. The V2 response has
+# NO vendor field, so this identifies the CODESYS v2 FAMILY (every 3S v2 runtime: WAGO, ABB,
+# Beckhoff-era, Fastwel CPM711/712, ...), with vendor left "unknown"; the OS/product strings carry
+# the device's own identity. CAVEAT: the 64/96/128 offsets are read from the NSE's parser, not yet
+# confirmed against a live capture, so "high" confidence requires a reply long enough to be a real
+# identification frame (reaches the first string field); the lone 0xBB signature byte is "low".
+_CODESYS_V2_QUERY_LE = bytes.fromhex("bbbb0100000001")  # little-endian query (Redpoint)
+_CODESYS_V2_QUERY_BE = bytes.fromhex("bbbb0100000101")  # big-endian query -- differs only in byte 6
+_CODESYS_V2_PORTS = (1200, 2455)                        # common defaults; some units relocate it
+
+
+def build_codesys_v2_request(big_endian: bool = False) -> bytes:
+    """The 7-byte CODESYS V2 identify query (Digital Bond Redpoint codesys-v2-discover.nse). The
+    little-endian and big-endian forms differ only in byte 6 (0x00 vs 0x01)."""
+    return _CODESYS_V2_QUERY_BE if big_endian else _CODESYS_V2_QUERY_LE
+
+
+def parse_codesys_v2_response(data: bytes) -> Optional[dict]:
+    """Parse a CODESYS V2 identify response. Gate: first byte 0xBB (per Redpoint). Returns
+    {os_name, os_type, product_type} as NUL-terminated latin-1 strings at 0-based offsets
+    64/96/128 (script-derived), or None if the gate fails. Fields past the frame end come back
+    empty rather than raising."""
+    if not data or data[0] != 0xBB:
+        return None
+
+    def _s(off: int) -> str:
+        if off >= len(data):
+            return ""
+        return data[off:].split(b"\x00", 1)[0].decode("latin-1", "replace")
+
+    return {"os_name": _s(64), "os_type": _s(96), "product_type": _s(128)}
+
+
+def probe_codesys_v2_identity(host: str, port: int = 1200, timeout: float = 5.0) -> FingerprintResult:
+    """Active CODESYS V2 runtime identify over TCP (default 1200; 2455 is the common alternate).
+    Sends the 7-byte Redpoint query -- little-endian first, big-endian on no reply -- and matches
+    the 0xBB response. Fail-closed: confidence 'none' if unreachable or no 0xBB reply. Vendor stays
+    'unknown' (the V2 response has no vendor field); the OS/product strings are the device identity.
+    Read-only: the query is an identify, never a program/write to the runtime."""
+    resp = b""
+    for be in (False, True):
+        sock = None
+        try:
+            sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            sock.connect((host, port))
+            sock.sendall(build_codesys_v2_request(big_endian=be))
+            resp = sock.recv(512)
+        except OSError:
+            resp = b""
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        if resp:
+            break
+    parsed = parse_codesys_v2_response(resp)
+    if parsed is None:
+        return FingerprintResult(confidence="none", method="codesys_v2_unreachable")
+    # 0xBB gate passed. "high" only when the reply reaches the first string field (a real
+    # identification frame); a lone signature byte is "low".
+    strong = len(resp) >= 65
+    return FingerprintResult(
+        vendor="unknown",  # V2 response carries no vendor field; this IDs the CODESYS v2 family.
+        model=parsed["product_type"] or "unknown",
+        confidence="high" if strong else "low",
+        method="codesys_v2_identify",
+        extra={"protocol": "codesys_v2", "port": port,
+               "os_name": parsed["os_name"], "os_type": parsed["os_type"],
+               "product_type": parsed["product_type"],
+               "note": "0xBB-gated CODESYS v2 identify (Redpoint); string offsets 64/96/128 script-derived"},
     )
 
 
@@ -2035,13 +2166,15 @@ def probe_profinet_dcp(host: str, timeout: float = 3.0, interface: Optional[str]
             # exchange, rather than to the DCP multicast address every device would answer.
             if name_raw:
                 extra["name_of_station"] = name_raw.decode("ascii", errors="replace").strip("\x00").strip()
+            pn_vendor_name = "unknown"
             if device_id_raw and len(device_id_raw) >= 4:
                 vid, did = struct.unpack_from("!HH", device_id_raw, 0)
                 extra["profinet_vendor_id"] = f"0x{vid:04X}"
                 extra["profinet_device_id"] = f"0x{did:04X}"
+                pn_vendor_name = lookup_profinet_vendor(vid) or pn_vendor_name
 
             return FingerprintResult(
-                vendor="unknown",
+                vendor=pn_vendor_name,
                 model=model,
                 confidence="low",
                 method="profinet_dcp_identify",
@@ -3429,12 +3562,20 @@ def probe_hartip_identity(host: str, port: int = 5094, timeout: float = 5.0) -> 
             return FingerprintResult(confidence="none", method="hartip_identity_mismatch")
 
         extra: dict = {}
+        hart_vendor = "unknown"
         try:  # best-effort Read Unique Identifier enrichment; device info begins at offset 15 (0-idx)
             sock.sendall(_HARTIP_CMD0)
             info = sock.recv(512)
             if len(info) >= 19 and info[0] == 0x01:
                 extra["expanded_device_type"] = int.from_bytes(info[15:17], "big")
                 extra["hart_protocol_major_revision"] = info[18]
+            # Manufacturer identification code: standalone 2-byte big-endian field at Cmd0 offset 31
+            # (0-idx), per nmap hartip-info.nse. Resolve it to a vendor name via the sourced FieldComm
+            # Common Tables map; leave "unknown" for an unmapped code (no guessing).
+            if len(info) >= 33 and info[0] == 0x01:
+                manid = int.from_bytes(info[31:33], "big")
+                extra["hart_manufacturer_id"] = manid
+                hart_vendor = lookup_hart_vendor(manid) or hart_vendor
         except OSError:
             pass
     except OSError:
@@ -3446,8 +3587,10 @@ def probe_hartip_identity(host: str, port: int = 5094, timeout: float = 5.0) -> 
             except OSError:
                 pass
 
+    # confidence stays "high" from the session-init confirmation (HART-IP is a multi-vendor FieldComm
+    # standard); vendor is named only when the Cmd0 manufacturer code resolves, else "unknown".
     return FingerprintResult(
-        vendor="unknown",  # HART-IP is a multi-vendor FieldComm standard — confirms the PROTOCOL
+        vendor=hart_vendor,
         confidence="high",
         method="hartip_session_init",
         extra=extra,
@@ -6574,6 +6717,209 @@ def probe_dlms_cosem_identity(host: str, port: int = 4059, timeout: float = 5.0)
     return FingerprintResult(confidence="none", method="dlms_identity_unverified")
 
 
+# ── Moxa NPort / MGate / switch UDP-4800 device discovery (Tier 2 active) ──
+# The Moxa "device search" broadcast. Request and response gate verified against Metasploit's
+# auxiliary/scanner/scada/moxa_discover.rb (read directly): the probe is the 8-byte literal
+# "\x01\x00\x00\x08\x00\x00\x00\x00" (byte 0 = function code 0x01 identify, byte 3 = payload length
+# 0x08), and a Moxa device replies with function code 0x81 (0x01|0x80), the Moxa OUI 00:90:e8 at
+# offset 14, and a total length of 24. Those three facts are all the module checks, and they are also
+# in the NPort protocol write-up and the Alturos discovery library. The module decodes no model / IP /
+# name, and no primary source documents those field offsets, so this records only what is verified:
+# the responding device is a Moxa unit and its MAC (the OUI plus the three bytes that follow it, i.e.
+# offsets 14..19 — a MAC's own first three bytes ARE the OUI). No fabricated fields.
+_MOXA_DISCOVER_REQUEST = b"\x01\x00\x00\x08\x00\x00\x00\x00"
+_MOXA_OUI = b"\x00\x90\xe8"
+
+
+def parse_moxa_discovery(data: bytes) -> Optional[FingerprintResult]:
+    """Parse a Moxa UDP-4800 device-discovery reply -> a Moxa device identity (vendor + MAC). Gate and
+    field positions are exactly those Metasploit's moxa_discover checks; see the block comment above."""
+    if len(data) != 24 or data[0] != 0x81 or data[14:17] != _MOXA_OUI:
+        return None
+    return FingerprintResult(
+        vendor="Moxa Technologies", model="Moxa device", confidence="medium",
+        method="moxa_discover", extra={"protocol": "moxa", "mac": data[14:20].hex(":")},
+    )
+
+
+# ── WS-Discovery (SOAP-over-UDP) ProbeMatch / Hello identity ──
+# WS-Discovery is SOAP-over-UDP multicast to 239.255.255.250:3702. A Probe (or an unsolicited Hello
+# a device multicasts when it joins) is answered with a ProbeMatches / Hello envelope whose ProbeMatch
+# (or Hello) element carries the device's EndpointReference (a urn:uuid), its Types (QNames), its
+# Scopes, and its XAddrs (service-description URLs). ONVIF IP cameras are the dominant device class and
+# encode model, friendly name and location in standard onvif:// scopes. Two namespace generations are
+# in the field and both are handled: OASIS WS-Discovery 1.1 (namespace http://docs.oasis-open.org/
+# ws-dd/ns/discovery/2009/01, used by ONVIF -- verified against the OASIS 1.1 spec) and the earlier
+# Microsoft WSDAPI 2005/04 (namespace http://schemas.xmlsoap.org/ws/2005/04/discovery, used by Windows
+# hosts and network printers -- verified against Microsoft's WSDAPI probe-message reference). The Probe
+# builders below emit both so devices of either generation answer; the parser matches either namespace.
+#
+# The response is UNTRUSTED network data, so it is parsed with bounded, namespace-prefix-agnostic regex
+# extraction of the handful of leaf elements that matter, NOT a full XML parser: Python's ElementTree
+# is documented as unsafe against hostile XML (entity-expansion / "billion laughs"), and pulling a few
+# well-known leaf tags out of one bounded UDP datagram needs no DOM. This sidesteps that attack surface
+# and adds no dependency. No field is fabricated: vendor stays "unknown" (no scope reliably carries it),
+# and the freeform ONVIF name/hardware scopes are recorded exactly as the device reported them.
+_WSD_NS_2009 = "docs.oasis-open.org/ws-dd/ns/discovery/2009/01"
+_WSD_NS_2005 = "schemas.xmlsoap.org/ws/2005/04/discovery"
+
+
+def _build_wsdiscovery_probe(ns_disc: str, ns_addr: str, action: str, to: str) -> bytes:
+    """Build a WS-Discovery match-all Probe SOAP envelope (no Types element -> matches every target,
+    per the spec) carrying a fresh urn:uuid MessageID. The discovery/addressing namespaces, the ad-hoc
+    To URN and the Probe Action differ between the OASIS 2009 and Microsoft 2005/04 generations."""
+    import uuid as _uuid
+    msg_id = f"urn:uuid:{_uuid.uuid4()}"
+    env = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"'
+        f' xmlns:a="{ns_addr}" xmlns:d="{ns_disc}">'
+        '<s:Header>'
+        f'<a:To>{to}</a:To>'
+        f'<a:Action>{action}</a:Action>'
+        f'<a:MessageID>{msg_id}</a:MessageID>'
+        '</s:Header>'
+        '<s:Body><d:Probe/></s:Body>'
+        '</s:Envelope>'
+    )
+    return env.encode("utf-8")
+
+
+def _build_wsdiscovery_probe_2009() -> bytes:
+    """OASIS WS-Discovery 1.1 (2009) Probe -- the generation ONVIF IP cameras use. Namespace, ad-hoc
+    To URN and Probe Action per docs.oasis-open.org/ws-dd/discovery/1.1/wsdd-discovery-1.1-spec.html."""
+    return _build_wsdiscovery_probe(
+        ns_disc="http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01",
+        ns_addr="http://www.w3.org/2005/08/addressing",
+        action="http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01/Probe",
+        to="urn:docs-oasis-open-org:ws-dd:ns:discovery:2009:01",
+    )
+
+
+def _build_wsdiscovery_probe_2005() -> bytes:
+    """Microsoft WSDAPI WS-Discovery 2005/04 Probe -- the generation Windows hosts and network printers
+    use. Namespace, To URN and Probe Action per Microsoft's WSDAPI probe-message reference."""
+    return _build_wsdiscovery_probe(
+        ns_disc="http://schemas.xmlsoap.org/ws/2005/04/discovery",
+        ns_addr="http://schemas.xmlsoap.org/ws/2004/08/addressing",
+        action="http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe",
+        to="urn:schemas-xmlsoap-org:ws:2005:04:discovery",
+    )
+
+
+def _wsd_text(tag: str, xml: str) -> Optional[str]:
+    """First inner text of <[prefix:]tag ...>...</[prefix:]tag>, namespace-prefix-agnostic. None if absent."""
+    m = re.search(r"<(?:\w+:)?" + tag + r"(?:\s[^>]*)?>(.*?)</(?:\w+:)?" + tag + r">", xml, re.S)
+    return m.group(1).strip() if m else None
+
+
+def _wsd_onvif_scope(scopes: str, kind: str) -> Optional[str]:
+    """Pull one onvif://www.onvif.org/<kind>/<value> scope value (percent-decoded). ONVIF encodes
+    hardware model, friendly name, type and location in these standard scope URIs."""
+    m = re.search(r"onvif://www\.onvif\.org/" + kind + r"/([^\s<]+)", scopes)
+    if not m:
+        return None
+    from urllib.parse import unquote
+    return unquote(m.group(1)).strip() or None
+
+
+def parse_wsdiscovery_probematch(data: bytes) -> Optional[FingerprintResult]:
+    """Parse a WS-Discovery ProbeMatches / Hello SOAP response -> device identity (endpoint uuid,
+    service XAddrs URLs, Types, Scopes; ONVIF model/name/location when present). Returns None unless the
+    datagram is a WS-Discovery discovery message (one of the two discovery namespaces + a ProbeMatch or
+    Hello element) that actually carries an endpoint or an XAddrs. Bye (a departure, not an identity) and
+    empty ProbeMatches are rejected. Namespace-agnostic (handles both the 2009 and 2005/04 generations)."""
+    if not data or len(data) > 65535:
+        return None
+    xml = data.decode("utf-8", "replace")
+    if _WSD_NS_2009 not in xml and _WSD_NS_2005 not in xml:
+        return None
+    if "ProbeMatch" not in xml and "Hello" not in xml:
+        return None
+    xaddrs = _wsd_text("XAddrs", xml)
+    endpoint = _wsd_text("Address", xml)      # EndpointReference/Address -> stable urn:uuid identity
+    if not (endpoint or xaddrs):
+        return None                           # a contentless envelope (e.g. empty ProbeMatches) is no device
+    types = _wsd_text("Types", xml)
+    scopes = _wsd_text("Scopes", xml) or ""
+    name = _wsd_onvif_scope(scopes, "name")
+    hardware = _wsd_onvif_scope(scopes, "hardware")
+    location = _wsd_onvif_scope(scopes, "location")
+    extra = {"protocol": "wsdiscovery"}
+    for key, val in (("xaddrs", xaddrs), ("types", types), ("scopes", scopes or None),
+                     ("endpoint", endpoint), ("onvif_name", name), ("onvif_location", location)):
+        if val:
+            extra[key] = val
+    return FingerprintResult(
+        vendor="unknown", model=hardware or "unknown", confidence="high",
+        method="wsdiscovery_probematch", extra=extra,
+    )
+
+
+# ── SSDP (UPnP) M-SEARCH response / NOTIFY announce identity ──
+# SSDP is HTTP-over-UDP multicast to 239.255.255.250:1900 (UPnP Device Architecture). A control point
+# sends an M-SEARCH; each matching device replies with a unicast "HTTP/1.1 200 OK" whose headers carry
+# ST (the matched target type), USN (the unique service name, a uuid-bearing id), LOCATION (the device
+# description URL) and SERVER (an OS/UPnP/product banner). Devices also announce unsolicited with
+# "NOTIFY * HTTP/1.1" + "NTS: ssdp:alive"; this parser accepts both so a future passive listener can
+# reuse it. Header names are case-insensitive. SERVER is a freeform banner, recorded as reported and
+# never mined into a vendor claim. Port 1900 and the header set are per the UPnP Device Architecture
+# (the expired 1999 SSDP draft predates the IANA port assignment); see the M-SEARCH builder below.
+# ST ssdp:all discovers every device/service; MX 2 bounds each device's random reply delay to <=2s. No
+# USER-AGENT is sent -- none is required, and omitting it keeps the operator's identity off the wire.
+_SSDP_MSEARCH_REQUEST = (
+    "M-SEARCH * HTTP/1.1\r\n"
+    "HOST: 239.255.255.250:1900\r\n"
+    'MAN: "ssdp:discover"\r\n'
+    "MX: 2\r\n"
+    "ST: ssdp:all\r\n"
+    "\r\n"
+).encode("ascii")
+
+
+def parse_ssdp_response(data: bytes) -> Optional[FingerprintResult]:
+    """Parse an SSDP M-SEARCH 200-OK response or an ssdp:alive NOTIFY -> device identity (USN/uuid,
+    device-or-service type, description LOCATION, SERVER banner). None unless the datagram is a valid
+    SSDP message carrying both a USN and a target type (ST on a response, NT on a NOTIFY); an
+    ssdp:byebye NOTIFY (a departure) is rejected. Nothing is fabricated: vendor/model stay "unknown"
+    and the freeform SERVER banner is recorded raw."""
+    if not data or len(data) > 65535:
+        return None
+    text = data.decode("latin-1", "replace")
+    lines = text.split("\r\n") if "\r\n" in text else text.split("\n")
+    if not lines:
+        return None
+    start = lines[0].strip().upper()
+    is_response = start.startswith("HTTP/1")
+    is_notify = start.startswith("NOTIFY ")
+    if not (is_response or is_notify):
+        return None
+    headers: dict = {}
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        headers[key.strip().lower()] = val.strip()
+    usn = headers.get("usn")
+    target = headers.get("st") or headers.get("nt")   # ST on a search response, NT on a NOTIFY announce
+    if not usn or not target:
+        return None
+    if is_notify and headers.get("nts", "").lower() != "ssdp:alive":
+        return None
+    extra = {"protocol": "ssdp", "usn": usn, "st": target}
+    if headers.get("location"):
+        extra["location"] = headers["location"]
+    if headers.get("server"):
+        extra["server"] = headers["server"]
+    m = re.search(r"uuid:([0-9a-fA-F-]+)", usn)
+    if m:
+        extra["uuid"] = m.group(1)
+    return FingerprintResult(
+        vendor="unknown", model="unknown", confidence="high",
+        method=("ssdp_notify" if is_notify else "ssdp_msearch"), extra=extra,
+    )
+
+
 # ── Moxa MXIO_V3 agent (ioLogik 2500) identity — TCP 10124 ──
 # Moxa's proprietary MXIO_V3 agent (SDK MXIO_V3_2500) serves TCP 10124 on the ioLogik 2500 remote-I/O
 # RTU family. Every frame, both directions, is [message] + CRC16-LE(message): the trailer is a standard
@@ -6646,6 +6992,226 @@ def parse_mxio_v3_frame(payload: bytes) -> Optional[FingerprintResult]:
                              method="mxio_v3", extra=extra)
 
 
+# Lantronix LDP / "77FEh" active identity probe (UDP 30718) — added 2026-12-24 to stand up Lantronix
+# device-server coverage (ICSA build-queue sweep; three 2026 advisories recur against this vendor:
+# ICSA-26-069-02, ICSA-26-272-01, ICSA-26-351-05 — EDS3000PS/EDS5000/G520 families). Lantronix's own
+# user guides (EDS3000 PMD-00010, EDS5000 PMD-00226) document UDP 30718 (0x77FE) as the LDP "query
+# port" that answers DeviceInstaller/Lantronix-Provisioning-Manager auto-discovery, so the responder's
+# existence on these families is vendor-confirmed, not inferred.
+#
+# Wire format NOT reverse-engineered or recalled here — taken from the public NSE library
+# lantronix77feh.lua by Vlatko Kosturjak (nmap-dev 2014-06-16 "Lantronix 77FEh library and sample
+# script"; companion tool github.com/kost/lantronix-witchcraft), fetched and read this pass. That
+# library defines three read queries, each answered by a reply whose header echoes (query code + 1):
+#   0x000000F4 (RCR)   -> 32-byte reply, header 0x000000F5 (version string at offset 17)
+#   0x000000F6 (INF)   -> 30-byte reply, header 0x000000F7 (device type @ bytes 9-11, MAC @ bytes 25-30)
+#   0x000000F8 (SETUP) -> 124-byte reply, header 0x000000F9 (carries the device's "simple password")
+# This probe sends ONLY the INF query (0x000000F6): it returns device type + MAC (identity) and nothing
+# sensitive. The SETUP/0xF8 query is deliberately NOT sent — it would pull the device's stored password
+# off the wire, which is neither needed for identification nor something a benign identity probe should
+# do. No set/reset command (the witchcraft tool's -R/-E/-S/-F) is implemented or sent; this is read-only.
+# A well-formed 0x000000F7 header on a >=30-byte UDP reply to the 0xF6 query is the positive — the same
+# exact-structured-reply bar probe_cisco_smi_identity uses; silence, short, or wrong-header replies are
+# all confidence="none" (fail-closed, per probe_snmp_identity's precedent).
+_LANTRONIX_LDP_PORT = 30718
+_LANTRONIX_LDP_INF_QUERY = b"\x00\x00\x00\xf6"
+_LANTRONIX_LDP_INF_REPLY_HEADER = b"\x00\x00\x00\xf7"
+
+
+def probe_lantronix_identity(host: str, port: int = _LANTRONIX_LDP_PORT,
+                             timeout: float = 5.0) -> FingerprintResult:
+    """Active Lantronix LDP ("77FEh") identity probe: one UDP INF query (0x000000F6) to port 30718.
+    confidence='high' only on a well-formed reply (>=30 bytes, header 0x000000F7) — a Lantronix LDP
+    responder, since 77FEh is a Lantronix-proprietary discovery protocol. Extracts device type (bytes
+    9-11) and MAC (bytes 25-30, OUI looked up for corroboration). Read-only: sends only the INF query,
+    never the SETUP/0xF8 password-bearing query and no set/reset command."""
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(_LANTRONIX_LDP_INF_QUERY, (host, port))
+        try:
+            data, _ = sock.recvfrom(1024)
+        except OSError:
+            return FingerprintResult(confidence="none", method="lantronix_identity_no_response")
+    except OSError:
+        return FingerprintResult(confidence="none", method="lantronix_identity_unreachable")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    if len(data) < 30 or data[0:4] != _LANTRONIX_LDP_INF_REPLY_HEADER:
+        return FingerprintResult(confidence="none", method="lantronix_identity_no_match")
+
+    devtype_hex = data[8:11].hex()
+    mac = ":".join(f"{b:02X}" for b in data[24:30])
+    oui_vendor = lookup_oui(mac)
+    return FingerprintResult(
+        vendor="Lantronix",
+        confidence="high",
+        method="lantronix_77feh_inf",
+        extra={"devtype": devtype_hex, "mac": mac, "oui_vendor": oui_vendor},
+    )
+
+
+# Digi ADDP (Advanced Device Discovery Protocol) active identity probe (UDP 2362) — added 2026-12-24
+# alongside the Lantronix LDP probe, same ICSA build-queue sweep. ICSA-26-188-07 covers Digi
+# PortServer TS / Digi One SP / Digi One IA device servers, and Digi had no identity probe at all
+# (checks/http/digi-*-default-creds.yaml are gated on vendor "Digi International" with nothing to
+# produce it — see that file's own note). ADDP is Digi's documented discovery protocol on UDP 2362;
+# Digi's own KB and the Digi One/PortServer TS user guide (92000305_E) list ADDP for these devices,
+# and the reference tool below records live ADDP replies from PortServer TS and Digi One SP
+# specifically (PortServer *II* is the exception that answers only SNMP, not ADDP — not this advisory).
+#
+# Wire format NOT recalled — taken from the public GPLv3 reference implementation severach/addp
+# (addp.pl, github.com/severach/addp), read this pass. Header: 4-byte magic ("DIGI"), 16-bit BE
+# packet type, 16-bit BE payload length, then payload. The discovery request is magic + type 0x0001
+# (DISCOVERY_REQUEST) + a 6-byte target MAC; all-FF (ff ff ff ff ff ff) means "query this unit". The
+# response is magic + type 0x0002 (DISCOVERY_RESPONSE) + a TLV body (opcode:1, length:1, data), whose
+# field opcodes include 0x01=MAC, 0x02=IP, 0x04=name, 0x08=firmware, 0x0D=hardware name.
+# This probe sends ONLY the discovery request (0x0001). It deliberately never sends the
+# state-changing ADDP packets the protocol also defines — STATIC_NETCONFIG (0x0003), REBOOT (0x0005),
+# or DHCP (0x0007) — which would reconfigure or reboot the device. Read-only identity. A well-formed
+# "DIGI"+0x0002 reply is the positive (fail-closed otherwise), same bar as the other probes here.
+_DIGI_ADDP_PORT = 2362
+_DIGI_ADDP_MAGIC = b"DIGI"
+_DIGI_ADDP_DISCOVERY_REQUEST = b"DIGI" + b"\x00\x01" + b"\x00\x06" + b"\xff\xff\xff\xff\xff\xff"
+_DIGI_ADDP_DISCOVERY_RESPONSE_TYPE = b"\x00\x02"
+_DIGI_ADDP_OPCODE_MAC = 0x01
+_DIGI_ADDP_OPCODE_NAME = 0x04
+_DIGI_ADDP_OPCODE_FIRMWARE = 0x08
+_DIGI_ADDP_OPCODE_HWNAME = 0x0D
+
+
+def probe_digi_addp_identity(host: str, port: int = _DIGI_ADDP_PORT,
+                             timeout: float = 5.0) -> FingerprintResult:
+    """Active Digi ADDP identity probe: one UDP discovery request (magic 'DIGI', type 0x0001, all-FF
+    target MAC) to port 2362. confidence='high' only on a well-formed reply (magic 'DIGI', type
+    0x0002 DISCOVERY_RESPONSE) — a Digi device server, since ADDP is Digi-proprietary. Parses the TLV
+    body for MAC (0x01), firmware (0x08), hardware name (0x0D) and device name (0x04). Read-only:
+    sends only the discovery request, never the ADDP netconfig/reboot/DHCP packets."""
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(_DIGI_ADDP_DISCOVERY_REQUEST, (host, port))
+        try:
+            data, _ = sock.recvfrom(2048)
+        except OSError:
+            return FingerprintResult(confidence="none", method="digi_addp_identity_no_response")
+    except OSError:
+        return FingerprintResult(confidence="none", method="digi_addp_identity_unreachable")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    if len(data) < 8 or data[0:4] != _DIGI_ADDP_MAGIC or data[4:6] != _DIGI_ADDP_DISCOVERY_RESPONSE_TYPE:
+        return FingerprintResult(confidence="none", method="digi_addp_identity_no_match")
+
+    # Walk the TLV body (opcode:1, length:1, value:length) starting after the 8-byte header.
+    extra: dict = {}
+    i = 8
+    while i + 2 <= len(data):
+        opcode = data[i]
+        length = data[i + 1]
+        value = data[i + 2:i + 2 + length]
+        if len(value) < length:
+            break
+        if opcode == _DIGI_ADDP_OPCODE_MAC and length == 6:
+            extra["mac"] = ":".join(f"{b:02X}" for b in value)
+        elif opcode == _DIGI_ADDP_OPCODE_FIRMWARE:
+            extra["firmware"] = value.decode("ascii", errors="replace").rstrip("\x00")
+        elif opcode == _DIGI_ADDP_OPCODE_HWNAME:
+            extra["hw_name"] = value.decode("ascii", errors="replace").rstrip("\x00")
+        elif opcode == _DIGI_ADDP_OPCODE_NAME:
+            extra["name"] = value.decode("ascii", errors="replace").rstrip("\x00")
+        i += 2 + length
+
+    if extra.get("mac"):
+        extra["oui_vendor"] = lookup_oui(extra["mac"])
+    return FingerprintResult(
+        vendor="Digi International",
+        confidence="high",
+        method="digi_addp_discovery_response",
+        extra=extra,
+    )
+
+
+# Tycon Systems TPDIN identity probe via the Microchip "Announce" protocol (UDP 30303) — added
+# 2026-12-24 to re-arm the Tycon TPDIN candidate (ICSA-26-351-09 / -246-08 / -202-01) after a firmware
+# sidecar sweep of the Tycon firmware ingest produced a served marker (lab-notes/
+# tycon-firmware-sweep-2026-12-24.md). Tycon's TPDIN power controllers run Microchip's TCP/IP stack
+# "Announce" responder on UDP 30303; Tycon's own "Discovery Tool" (a stock Microchip TCPIP Discoverer)
+# broadcasts a fixed query and the device replies with its config, including its model name.
+#
+# Wire format VERIFIED from the sweep's own extracted bytes this pass (not recalled, not taken on the
+# subagent's word): the query literal "Discovery: Who is out there?" + NUL + LF is in the tool's
+# TcpIpDiscoverTool.class (both v2.3 and v2.7), the destination port 30303 is the sipush 0x765F operand
+# (11 76 5f) in that class's bytecode, and the model strings "TPDIN-SC48-20-V3" / "TPDIN-Monitor-WEB2"
+# / "TPDIN-Monitor-WEB3" are present in the decoded device firmware (hex images). On the wire the
+# class-file modified-UTF-8 NUL (C0 80) collapses to a single 0x00 under getBytes("UTF-8").
+#
+# POSITIVE = a UDP/30303 Announce reply whose bytes contain the ASCII marker "TPDIN" (the Tycon model
+# prefix, firmware-confirmed and unique to Tycon). This matches the firmware-confirmed model literal as
+# a substring rather than parsing the reply's exact byte offsets (which were NOT independently verified
+# here) — so it never false-positives (nothing but a Tycon TPDIN puts "TPDIN" in a 30303 reply) and
+# fails safe (no marker -> confidence none). Read-only: sends only the discovery query, no config write.
+_TYCON_ANNOUNCE_PORT = 30303
+_TYCON_ANNOUNCE_QUERY = b"Discovery: Who is out there?\x00\x0a"
+_TYCON_TPDIN_MARKER = b"tpdin"
+
+
+def probe_tycon_tpdin_identity(host: str, port: int = _TYCON_ANNOUNCE_PORT,
+                               timeout: float = 5.0) -> FingerprintResult:
+    """Active Tycon TPDIN identity probe: one UDP Microchip "Announce" discovery query to port 30303.
+    confidence='high' only when the reply contains the ASCII "TPDIN" model marker (unique to Tycon,
+    firmware-confirmed) — reports the full model token found. Read-only: sends only the discovery
+    query, never any config-write Announce command."""
+    sock = None
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        sock.sendto(_TYCON_ANNOUNCE_QUERY, (host, port))
+        try:
+            data, _ = sock.recvfrom(2048)
+        except OSError:
+            return FingerprintResult(confidence="none", method="tycon_tpdin_identity_no_response")
+    except OSError:
+        return FingerprintResult(confidence="none", method="tycon_tpdin_identity_unreachable")
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    idx = data.lower().find(_TYCON_TPDIN_MARKER)
+    if idx < 0:
+        return FingerprintResult(confidence="none", method="tycon_tpdin_identity_no_marker")
+
+    # Capture the model token around the marker (printable ASCII run), for the finding detail.
+    start = idx
+    while start > 0 and 0x20 <= data[start - 1] < 0x7f:
+        start -= 1
+    end = idx
+    while end < len(data) and 0x20 <= data[end] < 0x7f:
+        end += 1
+    model = data[start:end].decode("ascii", errors="replace").strip()
+    return FingerprintResult(
+        vendor="Tycon Systems",
+        model=model or "TPDIN",
+        confidence="high",
+        method="tycon_microchip_announce",
+        extra={"model": model},
+    )
+
+
 PROTOCOL_PROBES = {
     "geoscada_soap_unauth_query": probe_geoscada_soap_unauth_query,
     "geoscada_webx_identity": probe_geoscada_webx_identity,
@@ -6716,7 +7282,11 @@ PROTOCOL_PROBES = {
     "atg_tls350_identity": probe_atg_tls350_identity,
     "hsms_identity": probe_hsms_identity,
     "codesys_gateway": probe_codesys_gateway,
+    "codesys_v2_identity": probe_codesys_v2_identity,
     "factorytalk_rna_identity": probe_factorytalk_rna_identity,
+    "lantronix_identity": probe_lantronix_identity,
+    "digi_addp_identity": probe_digi_addp_identity,
+    "tycon_tpdin_identity": probe_tycon_tpdin_identity,
 }
 
 # OPC Classic (DCOM/MS-RPC, tcp/135) discovery probes live in core/dcom.py; registered here after
@@ -6747,6 +7317,19 @@ PROBE_NOTES: dict = {
     "crestron_cip_identity": ("Benign: connects and reads the processor's unsolicited greeting; sends "
                               "no panel registration or join values. SCIP/TLS devices (port 41796) will "
                               "not answer on 41794."),
+    "lantronix_identity": ("Lantronix LDP discovery (UDP 30718): sends only the read-only INF query "
+                           "(0x77FE / 0x000000F6) and reads the device type + MAC from the reply. It "
+                           "deliberately never sends the SETUP/0xF8 query, which would return the "
+                           "device's configured password."),
+    "digi_addp_identity": ("Digi ADDP discovery (UDP 2362): sends only the read-only discovery request "
+                           "(magic \"DIGI\", type 0x0001) and parses MAC/firmware/model from the reply. "
+                           "It deliberately never sends the ADDP network-config, reboot, or DHCP "
+                           "commands."),
+    "tycon_tpdin_identity": ("Microchip TCP/IP-stack \"Announce\" discovery (UDP 30303): sends the one "
+                             "read-only query 'Discovery: Who is out there?' that Tycon's own Discovery "
+                             "Tool uses, no config-write Announce command. Confirms only when the reply "
+                             "carries the Tycon \"TPDIN\" model marker (TPDIN-SC48-20 / Monitor-WEB2/WEB3). "
+                             "Other Microchip-Announce devices may answer the query without matching."),
 }
 
 

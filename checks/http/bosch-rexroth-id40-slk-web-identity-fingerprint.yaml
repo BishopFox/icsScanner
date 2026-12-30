@@ -1,0 +1,67 @@
+# Bosch Rexroth ID40/SLK fieldbus-link-module web-UI identity fingerprint. Unauthenticated,
+# read-only (single GET / of the home page), FINGERPRINT_ONLY. Firmware-confirmed 2026-12-23 by
+# decoding the three official ID40/SLK packages (ID40_slk-can-V4.0.zip, ID40_slk-ibs-V4.0.zip,
+# id40_slk-pdp-v4.1.10.34.zip -> uuencoded gzip'd PowerPC ELF app.elf, string-extracted): the
+# embedded HTTP server serves index.html at the root with a byte-identical title across all three
+# fieldbus variants (CAN / InterBus / PROFIBUS-DP):
+#   <!-- $Id: index.html,v 1.16 2006/12/17 ... --> <html> <title>ID 40/SLK Homepage</title>
+# and stamps its own error/404 pages with <ADDRESS>ID40/SLK HTTP Server Port 80</ADDRESS>. The only
+# auth strings in the binary belong to a PPP/PAP dial-up stack ("No secret found for PAP login"),
+# not the HTTP server -- there is no HTTP 401/realm/WWW-Authenticate anywhere, so the home page is
+# unauthenticated.
+#
+# SAFE BY CONSTRUCTION: this check fetches ONLY GET / (the benign navigation home page). It never
+# touches the module's consequential endpoints -- /shellcmd (free-text command), /xid/set (register
+# write), /xid/bal-mem (memory dump) -- which stay in the human-supervised standalone tool
+# (scripts/safety_critical/id40_slk_shellcmd_*.py) and the detection_hints on
+# checks/candidates/bosch-rexroth-id40-slk-unauthenticated-http-diagnostic-shell.yaml. This is
+# identity only: it reports that the device IS an ID40/SLK, not that the unauth-control gap is live.
+check_id: http-bosch-rexroth-id40-slk-web-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Bosch Rexroth"
+  product: "ID 40/SLK fieldbus link module (SLK-CAN / SLK-IBS / SLK-PDP)"
+params:
+  path: "/"
+  body_regex: '<title>ID ?40/SLK Homepage</title>'
+  success_status: 200
+  https: false
+  default_port: 80
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response identifying a Bosch Rexroth ID40/SLK fieldbus link module: the home page title ID 40/SLK Homepage, or the server's own ID40/SLK HTTP Server Port 80 stamp in its error-page ADDRESS footer. Both are firmware-confirmed verbatim across the CAN / IBS / PDP variants."
+    match: any
+    patterns:
+      - context: response
+        regex: '<title>ID ?40/SLK Homepage</title>'
+      - context: response
+        regex: 'ID40/SLK HTTP Server Port 80'
+  broad:
+    description: "Any HTTP response carrying the ID 40/SLK product string -- Bosch Rexroth ID40/SLK device-identification class."
+    patterns:
+      - context: response
+        regex: 'ID ?40/SLK'
+references:
+  - "Firmware-confirmed 2026-12-23: Bosch Rexroth official packages ID40_slk-can-V4.0.zip / ID40_slk-ibs-V4.0.zip / id40_slk-pdp-v4.1.10.34.zip, decoded (.uze uuencoded gzip'd PowerPC ELF) and string-extracted -- index.html title 'ID 40/SLK Homepage' and the 'ID40/SLK HTTP Server Port 80' ADDRESS stamp present byte-identically in all three."
+  - "Research record + the consequential-endpoint detection_hints: checks/candidates/bosch-rexroth-id40-slk-unauthenticated-http-diagnostic-shell.yaml"
+description: >
+  Unauthenticated identity fingerprint for Bosch Rexroth ID40/SLK fieldbus link modules (SLK-CAN,
+  SLK-IBS, SLK-PDP). A single read-only GET / returns the embedded HTTP server's navigation home
+  page, whose title is 'ID 40/SLK Homepage' (firmware-confirmed verbatim across all three fieldbus
+  variants); the server also stamps its error pages with 'ID40/SLK HTTP Server Port 80'. Matching
+  either identifies the device as an ID40/SLK module (FINGERPRINT_ONLY) for inventory. Benign: the
+  home page is fetched read-only over an unauthenticated server (no HTTP auth exists on the device),
+  and this check never touches the module's consequential /shellcmd, /xid/set or /xid/bal-mem
+  endpoints -- those stay in the human-supervised standalone tool. No cve_id: the unauthenticated
+  register/memory/shell exposure is tracked separately on the candidate research record; identifying
+  the device is not the same as confirming that gap. HTTP/80.

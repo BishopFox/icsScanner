@@ -1,0 +1,69 @@
+# WAGO PFC Web-Based Management (WBM) identity fingerprint. Unauthenticated, read-only (single GET of
+# the WBM single-page-app shell), FINGERPRINT_ONLY. Firmware-confirmed 2026-12-23 by unblob-extracting
+# the official PFC image WAGO_FW0750-8x0x_V031008_IX22_r68457.img (ext filesystem). The lighttpd web
+# server (server.document-root = /var/www) serves the WBM G2 single-page app at /wbm, and
+# redirect_wbm.conf maps "^/$" => "/wbm" so the device root lands on it:
+#   /var/www/wbm/index.html:  <title>Web-based Management</title> ... <script src="pfc.js?<hash>">
+# The pfc.js bundle is WAGO's own (string 'WAGO' present inside); the generic title alone is not
+# WAGO-specific, so the fingerprint requires both the title and the pfc.js reference together.
+#
+# UNAUTHENTICATED: every /wbm auth.require rule in /etc/lighttpd/auth.conf is commented out, and the
+# active /wbm block (wbm_enabled.conf) only adds a Content-Security-Policy header -- no HTTP auth
+# gates the WBM shell, so GET /wbm/index.html returns it without credentials. HTTPS by default: for
+# non-local clients mode_https redirects http(80) to https(443), so the fingerprint targets 443.
+#
+# SAFE BY CONSTRUCTION: fetches ONLY GET /wbm/index.html (the static SPA shell). It issues none of the
+# WBM's state-changing actions (user/password, firewall, PLC runtime, firmware) -- those are driven by
+# the SPA's authenticated API calls, not touched here. Identity only: it reports that the device IS a
+# WAGO PFC running WBM, not that any configuration gap is live. No cve_id.
+check_id: http-wago-pfc-wbm-web-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "WAGO"
+  product: "PFC100/PFC200 and compatible Linux controllers (750-8xxx) -- Web-Based Management (WBM G2 single-page app)"
+params:
+  path: "/wbm/index.html"
+  body_regex: '<title>Web-based Management</title>.*src="pfc\.js'
+  success_status: 200
+  https: true
+  default_port: 443
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: https
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response from a WAGO PFC Web-Based Management shell: the WBM single-page-app index carries BOTH the 'Web-based Management' title AND a reference to WAGO's pfc.js bundle. The title alone is generic; the pfc.js bundle reference is the WAGO-specific element, so both are required together."
+    match: all
+    patterns:
+      - context: response
+        regex: '<title>Web-based Management</title>'
+      - context: response
+        regex: 'src="pfc\.js'
+  broad:
+    description: "Any HTTP response referencing WAGO's WBM single-page-app bundle or carrying the WBM title -- WAGO PFC device-identification class."
+    match: any
+    patterns:
+      - context: response
+        regex: 'src="pfc\.js'
+      - context: response
+        regex: '<title>Web-based Management</title>'
+references:
+  - "Firmware-confirmed 2026-12-23: WAGO official PFC image WAGO_FW0750-8x0x_V031008_IX22_r68457.img, unblob-extracted -- /var/www/wbm/index.html serves <title>Web-based Management</title> plus <script src=pfc.js?...> (pfc.js contains 'WAGO'); /etc/lighttpd/redirect_wbm.conf maps ^/$ => /wbm; /etc/lighttpd/auth.conf has every /wbm auth.require rule commented out, so the WBM shell is served without HTTP auth."
+  - "Research record for default credentials on the same device class: checks/candidates/wago-750-series-default-creds.yaml"
+description: >
+  Unauthenticated identity fingerprint for WAGO PFC100/PFC200 (750-8xxx) and compatible Linux
+  controllers running Web-Based Management (WBM). A single read-only GET /wbm/index.html returns the
+  WBM single-page-app shell, whose title is 'Web-based Management' and which loads WAGO's pfc.js
+  bundle; matching both identifies the device as a WAGO PFC WBM (FINGERPRINT_ONLY) for inventory.
+  Benign: the WBM shell is served read-only and without HTTP auth (every /wbm auth rule is disabled in
+  the firmware's lighttpd config), and this check touches none of the WBM's state-changing actions,
+  which run through the SPA's authenticated API. No cve_id: device identity is not a vulnerability;
+  default-credential exposure on this class is tracked separately on the candidate research record.
+  HTTPS/443 (the WBM default; HTTP/80 redirects to HTTPS for remote clients).

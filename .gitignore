@@ -1,6 +1,10 @@
 # python
 __pycache__/
 *.pyc
+*.egg-info/
+# virtualenv (CONTRIBUTING.md's dev setup creates .venv in-repo)
+.venv/
+venv/
 
 # scan output — JSONL logs may contain evidence bytes from live targets; treat like a fuzzer's
 # crash corpus, never publish or commit
@@ -60,3 +64,9 @@ dist/
 # raw hash/crack working files — never commit (secret-bearing)
 lab-notes/*-shadow-for-crack.txt
 lab-notes/*shadow*.txt
+
+# CSAF CVE->version index — regenerable cache (scripts/build_csaf_cve_index.py), ~3 MB, do not commit
+lab-notes/csaf-cve-index.json
+
+# TAXII poller output -- regenerable STIX bundle + checkpoint cache (scripts/poll_taxii.py), do not commit
+lab-notes/stix/

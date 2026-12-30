@@ -19,6 +19,9 @@ Use GitHub Issues for bug reports and feature requests. A good bug report includ
 
 ## Development setup
 
+The virtualenv is required, not optional: the system Python is usually externally managed
+(PEP 668), which blocks a direct `pip install`, and the base interpreter may not ship `pip` at all.
+
 ```bash
 git clone https://github.com/BishopFox/icsScanner.git
 cd icsScanner
@@ -34,6 +37,16 @@ bash scripts/run_tests.sh          # add -q for quiet (failures + summary only)
 ```
 
 CI runs the same suite on every push and pull request across Python 3.10–3.12.
+
+## Releasing
+
+The project uses semantic versioning, single-sourced from `icsscanner.VERSION` (`pyproject.toml` reads
+it dynamically). Changes accumulate under `## [Unreleased]` in `CHANGELOG.md`. A maintainer cuts a
+release by bumping the version, rolling that section into a dated `## [X.Y.Z]` heading, and pushing a
+`vX.Y.Z` tag. The tag triggers `.github/workflows/release.yml`, which runs the test suite, verifies the
+tag matches `icsscanner.VERSION`, builds the sdist + wheel, and attaches them to a GitHub Release with
+that version's CHANGELOG section as the notes. For a reproducible install pinned to exact dependency
+versions, use `requirements.lock` (see its header).
 
 ## Contributing a check
 

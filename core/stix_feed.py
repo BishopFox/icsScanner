@@ -22,6 +22,16 @@ from typing import Optional, Union
 # cve (upper) -> {"campaigns": [...], "actors": [...], "malware": [...],
 #                 "techniques": [...], "advisories": [...]}
 _CACHE: Optional[dict] = None
+# ATT&CK technique id (upper, e.g. "T0855") -> {"actors": [...], "campaigns": [...], "malware": [...]}:
+# who is KNOWN TO USE a technique. This powers the technique-level device join for findings that carry
+# an ATT&CK-for-ICS technique id but no CVE the CVE map can key on. It is a CLASS-level signal ("this
+# technique is used against this kind of device"), never attribution of a specific host to an actor;
+# the reporter labels it as such. Built from the same bundle as _CACHE, from actor/campaign/malware
+# --uses--> attack-pattern relationships (the ATT&CK STIX shape).
+_TECH_CACHE: Optional[dict] = None
+# ATT&CK technique id (upper) -> human-readable technique name, from the bundle's attack-pattern
+# objects. Lets the SARIF taxonomy name each taxon instead of emitting a bare id.
+_TECH_NAMES: Optional[dict] = None
 _LOADED_FROM: Optional[str] = None
 
 _SRC_KIND = {
@@ -99,27 +109,71 @@ def _build(bundle: dict) -> dict:
     return {k: v for k, v in ctx.items() if any(v.values())}
 
 
+def _build_techniques(bundle: dict) -> dict:
+    """Build the ATT&CK technique -> {actors, campaigns, malware} map from the same bundle: who is
+    known to use each technique. Reads actor/campaign/malware --uses--> attack-pattern relationships
+    (handling either direction defensively), keyed by the attack-pattern's ATT&CK external id."""
+    objects = [o for o in (bundle.get("objects") or []) if isinstance(o, dict)]
+    by_id = {o["id"]: o for o in objects if o.get("id")}
+    technique = {oid: _technique_of(o).upper() for oid, o in by_id.items()
+                 if o.get("type") == "attack-pattern" and _technique_of(o)}
+
+    tctx: dict = {}
+
+    def _slot(tid: str) -> dict:
+        return tctx.setdefault(tid, {"actors": [], "campaigns": [], "malware": []})
+
+    for o in objects:
+        if o.get("type") != "relationship":
+            continue
+        a_ref, b_ref = o.get("source_ref"), o.get("target_ref")
+        for user_ref, ap_ref in ((a_ref, b_ref), (b_ref, a_ref)):
+            tid = technique.get(ap_ref)
+            user = by_id.get(user_ref)
+            if tid and user and user.get("type") in _SRC_KIND and user.get("name"):
+                _add(_slot(tid)[_SRC_KIND[user["type"]]], user["name"])
+
+    return {k: v for k, v in tctx.items() if any(v.values())}
+
+
+def _build_tech_names(bundle: dict) -> dict:
+    """Map ATT&CK technique id (upper) -> technique name from the bundle's attack-pattern objects."""
+    names: dict = {}
+    for o in (bundle.get("objects") or []):
+        if isinstance(o, dict) and o.get("type") == "attack-pattern":
+            tid = _technique_of(o)
+            if tid and o.get("name"):
+                names[tid.upper()] = str(o["name"])
+    return names
+
+
 def load_bundle(path: Union[str, Path]) -> int:
-    """Load a STIX 2.1 bundle file into the module cache; return the number of CVEs with context.
-    Raises on a missing or invalid file (callers wanting fail-soft should catch)."""
-    global _CACHE, _LOADED_FROM
+    """Load a STIX 2.1 bundle file into the module caches (CVE map + technique map + technique names);
+    return the number of CVEs with context. Raises on a missing or invalid file (callers wanting
+    fail-soft should catch)."""
+    global _CACHE, _TECH_CACHE, _TECH_NAMES, _LOADED_FROM
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    _CACHE = _build(data) if isinstance(data, dict) else {}
+    if isinstance(data, dict):
+        _CACHE = _build(data)
+        _TECH_CACHE = _build_techniques(data)
+        _TECH_NAMES = _build_tech_names(data)
+    else:
+        _CACHE, _TECH_CACHE, _TECH_NAMES = {}, {}, {}
     _LOADED_FROM = str(path)
     return len(_CACHE)
 
 
 def _ensure_loaded() -> dict:
-    global _CACHE
+    global _CACHE, _TECH_CACHE, _TECH_NAMES
     if _CACHE is None:
         env = os.environ.get("ICSSCANNER_STIX_BUNDLE")
         if env and Path(env).is_file():
             try:
                 load_bundle(env)
             except Exception:   # noqa: BLE001 - a bad bundle must not break scanning
-                _CACHE = {}
+                _CACHE, _TECH_CACHE, _TECH_NAMES = {}, {}, {}
         else:
-            _CACHE = {}
+            _CACHE, _TECH_CACHE, _TECH_NAMES = {}, {}, {}
     return _CACHE
 
 
@@ -135,8 +189,33 @@ def advisory_context(cve: Optional[str]) -> Optional[dict]:
     return {k: v for k, v in ctx.items() if v}
 
 
+def technique_context(technique_id: Optional[str]) -> Optional[dict]:
+    """Class-level context for an ATT&CK technique id from the loaded bundle: the actors / campaigns /
+    malware KNOWN TO USE that technique. None when no bundle is configured or the technique is absent.
+    This is a correlation signal about a technique, NOT evidence that a named actor targeted a specific
+    host -- callers must present it as class-level, never as attribution."""
+    if not technique_id:
+        return None
+    _ensure_loaded()  # populates both caches together
+    ctx = (_TECH_CACHE or {}).get(str(technique_id).strip().upper())
+    if not ctx:
+        return None
+    return {k: v for k, v in ctx.items() if v}
+
+
+def technique_name(technique_id: Optional[str]) -> Optional[str]:
+    """Human-readable name for an ATT&CK technique id from the loaded bundle, or None. Used to label
+    SARIF taxonomy taxa; absent (None) when no bundle is loaded or the id is not in it."""
+    if not technique_id:
+        return None
+    _ensure_loaded()
+    return (_TECH_NAMES or {}).get(str(technique_id).strip().upper())
+
+
 def reset() -> None:
-    """Clear the module cache (used by tests and when reconfiguring the bundle path)."""
-    global _CACHE, _LOADED_FROM
+    """Clear the module caches (used by tests and when reconfiguring the bundle path)."""
+    global _CACHE, _TECH_CACHE, _TECH_NAMES, _LOADED_FROM
     _CACHE = None
+    _TECH_CACHE = None
+    _TECH_NAMES = None
     _LOADED_FROM = None

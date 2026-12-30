@@ -1,0 +1,80 @@
+# ICS Electronics 80xx/90xx Ethernet-interface web-UI identity fingerprint. Unauthenticated,
+# read-only (single GET / of the welcome page), FINGERPRINT_ONLY. Firmware-confirmed 2026-12-23 from
+# the official update packages ICS_9065R8_AUpdate.zip and ICS_9099R14_AUpdate.zip (downloaded from
+# icselect.com, HTML web-root unpacked). The embedded "80xx WebServer" serves index.html at the root
+# with a product-stamped title and the ICS logo:
+#   9065 (Ethernet-to-GPIB):   <title>ICS 9065 Index Page</title> ... <img src="ICS-Logo.gif" ...>
+#   9099 (Ethernet-to-Modbus): <title>ICS 9099 Index Page</title> ... <img src="ICS-Logo.gif" ...>
+# The 9065's error pages (404/500/501) additionally stamp <ADDRESS>80xx WebServer</ADDRESS> -- the
+# embedded HTTP server's own self-identifier (present on the 9065/8064 80xx-family error pages;
+# NOT emitted by the 9099's error pages, so it is a family marker, not a universal one). No HTTP auth
+# exists on the device (the entire web UI, including the config form, is served unauthenticated; see
+# the candidate research record), so GET / returns the welcome page without credentials.
+#
+# SCOPE: this matches ICS-branded units only -- GET / must carry both a '<model> Index Page' title
+# and the ICS logo. The TestEquity-branded TE9099 OEM variant in the same package is a genuine
+# rebrand (serves 'testequity.jpg', title '9099 Welcome Page', no 'ICS' or '80xx WebServer' string
+# anywhere) and is deliberately NOT matched here: it self-identifies as a different vendor and would
+# need its own TestEquity fingerprint rather than being mislabelled 'ICS Electronics'.
+#
+# SAFE BY CONSTRUCTION: this check fetches ONLY GET / (the benign welcome page). It never issues the
+# consequential GET /cgi?... requests (network/GPIB reconfig, flash update, instrument command relay)
+# that live on config.html / control.html -- those stay documented on the candidate research records
+# and their detection_hints. This is identity only: it reports that the device IS an ICS Electronics
+# 80xx/90xx Ethernet interface, not that the unauthenticated-/cgi gap is live.
+check_id: http-ics-electronics-80xx-90xx-web-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "ICS Electronics"
+  product: "80xx/90xx Ethernet interface web server (9065 Ethernet-to-GPIB, 9099 Ethernet-to-Modbus, 8064 Ethernet-to-Relay)"
+params:
+  path: "/"
+  body_regex: '<title>(ICS )?\d{3,4} (Index|Welcome) Page</title>.*ICS-Logo\.gif'
+  success_status: 200
+  https: false
+  default_port: 80
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response identifying an ICS Electronics 80xx/90xx Ethernet interface: the welcome-page title (ICS <model> Index Page / <model> Welcome Page), the server's own 80xx WebServer stamp in its error-page ADDRESS footer, or the Model <model> Welcome Page heading. All three are firmware-confirmed verbatim in the 9065 and 9099 update packages."
+    match: any
+    patterns:
+      - context: response
+        regex: '<title>(ICS )?\d{3,4} (Index|Welcome) Page</title>'
+      - context: response
+        regex: '80xx WebServer'
+      - context: response
+        regex: 'Model \d{3,4} Welcome\s+Page'
+  broad:
+    description: "Any HTTP response carrying the ICS Electronics embedded web server's self-identifier or logo -- 80xx/90xx device-identification class."
+    match: any
+    patterns:
+      - context: response
+        regex: '80xx WebServer'
+      - context: response
+        regex: 'ICS-Logo\.gif'
+references:
+  - "Firmware-confirmed 2026-12-23: ICS Electronics official update packages ICS_9065R8_AUpdate.zip and ICS_9099R14_AUpdate.zip (icselect.com), HTML web-root unpacked -- ICS-branded index.html served at / with title 'ICS 9065 Index Page' / 'ICS 9099 Index Page' and <img src=ICS-Logo.gif>, plus the '80xx WebServer' stamp in the ADDRESS footer of the 9065's 404/500/501 error pages. The TestEquity-rebranded TE9099 welcome page (testequity.jpg, no ICS string) is intentionally out of scope."
+  - "Research records + the consequential-/cgi detection_hints: checks/candidates/ics-electronics-90xx-unauthenticated-cgi-config-write.yaml, checks/candidates/ics-electronics-9065-9099-unauthenticated-gpib-modbus-command-relay.yaml, checks/candidates/ics-electronics-8064-unauthenticated-relay-control.yaml"
+description: >
+  Unauthenticated identity fingerprint for ICS Electronics 80xx/90xx Ethernet interfaces (9065
+  Ethernet-to-GPIB gateway, 9099 Ethernet-to-Modbus RTU interface, 8064 Ethernet-to-Relay, and the
+  wider 80xx/90xx family). A single read-only GET / returns the "80xx WebServer" welcome page, whose
+  title is stamped with the model (ICS 9065 Index Page / ICS 9099 Index Page, firmware-confirmed) and
+  which carries the ICS logo; the 9065/80xx error pages also stamp '80xx WebServer'. Matching the
+  title plus the ICS logo identifies an ICS-branded 80xx/90xx interface (FINGERPRINT_ONLY) for
+  inventory; the TestEquity-rebranded TE9099 OEM variant is out of scope (different vendor identity).
+  Benign: the welcome page is fetched read-only over a server that has no HTTP auth, and this check
+  never issues the consequential GET /cgi reconfig / flash / instrument-command requests -- those
+  stay on the candidate research records. No cve_id: the unauthenticated /cgi config-write and
+  command-relay exposure is tracked separately; identifying the device is not the same as confirming
+  that gap. HTTP/80.

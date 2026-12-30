@@ -1,0 +1,53 @@
+# Candidate stub — ICSA build-queue sweep 2026-12-24 (scripts/csaf_coverage_gap.py). NOT executable
+# (no `kind`). Lantronix G520 Series Cellular Gateway, CISA ICSA-26-272-01 (released 2026-09-29),
+# reported by Ievgen Bondarenko.
+#
+# WHY A CANDIDATE, NOT ARMED: both findings are exploit-requiring, not a served marker, and both
+# require an attacker-controlled input the scanner cannot (and must not) supply. No served identity
+# distinguishes the affected build; the lantronix_identity LDP fingerprint identifies the gateway but
+# carries no firmware version. Exploitation is state-changing (root code execution / malicious
+# package install), so it stays human-invoked, never auto-armed.
+#
+# THE FINDING (2 CVEs; affected: G520 Series 2.6.0.4R6_stable; fixed 2.6.0.7R6). CVSS copied from the
+# advisory, never re-scored:
+#   CVE-2026-84409  CWE-79  stored XSS -> code execution: the update mechanism fetches update metadata
+#                   over unencrypted HTTP and the web UI inserts it into the page as HTML; the same
+#                   authenticated origin can run root-level system commands. Requires an attacker who
+#                   can influence the (cleartext HTTP) update metadata. CVSS3.1 7.5
+#                   AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:H/A:H (CVSS4 7.7 AV:N/AC:L/AT:P/PR:N/UI:P).
+#   CVE-2026-91191  CWE-347 improper signature verification: the OPKG signature check is disabled at
+#                   boot and optional packages are restored from a writable unsigned feed; the public
+#                   SDK ships the production private key trusted by stable+beta firmware, so an
+#                   attacker who can supply a malicious package runs root code at install. CVSS3.1 7.5
+#                   AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:H/A:H (CVSS4 7.7 AV:N/AC:L/AT:P/PR:N/UI:P).
+# TO RE-ARM: neither is a FINGERPRINT_ONLY identity. CVE-2026-84409 needs a man-in-the-middle on the
+# cleartext-HTTP update channel; CVE-2026-91191 needs the attacker to plant a signed-with-leaked-key
+# package. Both are state-changing exploitation and stay standalone, human-invoked. The separate
+# lantronix_identity fingerprint covers inventory/correlation.
+
+check_id: candidate-lantronix-g520-cellular-gateway-icsa-26-272-01
+protocol: lantronix
+cve_id: CVE-2026-84409
+severity: "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:H/I:H/A:H (7.5 HIGH) — CVE-2026-84409 per CISA ICSA-26-272-01; representative of 2 CVEs, see description. Scores copied from the advisory, never re-scored."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  protocol_probe: lantronix_identity
+description: >
+  Lantronix G520 Series Cellular Gateway, CISA ICSA-26-272-01: two vulnerabilities enabling root code
+  execution. CVE-2026-84409 (CWE-79): the firmware-update mechanism fetches update metadata over
+  cleartext HTTP and the web UI inserts it into the page as HTML (stored XSS), and the authenticated
+  origin can run root-level system commands — exploitation requires influencing the HTTP update
+  metadata. CVE-2026-91191 (CWE-347): the OPKG package-signature check is disabled at boot and
+  optional packages are restored from a writable unsigned feed; the public SDK contains the
+  production private key trusted by stable/beta firmware, so a malicious package installs as root.
+  Affected G520 Series 2.6.0.4R6_stable; fixed 2.6.0.7R6. Candidate only — both are exploit-requiring
+  (need attacker-controlled update metadata / a malicious package) and state-changing, not a served
+  identity marker; the separate lantronix_identity fingerprint identifies the gateway but LDP carries
+  no firmware version to gate the affected build.
+advisory_url: "https://www.cisa.gov/news-events/ics-advisories/icsa-26-272-01"
+references:
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-272-01"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-84409"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-91191"

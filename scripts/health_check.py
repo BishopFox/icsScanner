@@ -39,6 +39,35 @@ def rel(p: Path) -> str:
     except ValueError: return str(p)
 
 
+def _validator_python() -> str:
+    """Interpreter for the B3 real-tool validators (sigma / idstools / contentctl).
+
+    contentctl requires Python < 3.14, so on a 3.14+ host these deps cannot live in the
+    interpreter running this script; the validators then belong in a dedicated py<3.14 venv.
+    Resolution order: $HEALTH_VALIDATOR_PY, then conventional project validator venvs that
+    actually import all three modules, else the current interpreter (which, if the libs are
+    absent, lets B3 report a genuine gap rather than silently skip it)."""
+    want = ("sigma.collection", "idstools.rule", "contentctl.objects.constants")
+
+    def ok(py: str) -> bool:
+        if not py or not Path(py).exists():
+            return False
+        probe = "import importlib\n" + "\n".join(f"importlib.import_module({m!r})" for m in want)
+        return subprocess.run([py, "-c", probe], capture_output=True).returncode == 0
+
+    env = os.environ.get("HEALTH_VALIDATOR_PY")
+    if env and ok(env):
+        return env
+    home = Path.home()
+    for c in (DETGEN / ".venv" / "bin" / "python",
+              REPO / ".venv-validators" / "bin" / "python",
+              home / ".local" / "icsscanner-validator-venv" / "bin" / "python"):
+        if ok(str(c)):
+            return str(c)
+    # If the validator interpreter lives elsewhere, point HEALTH_VALIDATOR_PY at it (above).
+    return sys.executable
+
+
 # ---------------------------------------------------------------- Part A
 def part_a():
     checks_dir = REPO / "checks"
@@ -198,12 +227,15 @@ def part_b(ctx):
         add(INFO, "B2-coverage", "detection-gen/output not present; skipped coverage/orphan checks")
 
     # B3 real-tool validators
+    vpy = _validator_python()
+    if vpy != sys.executable:
+        add(INFO, "B3-validate", f"validator interpreter: {vpy}")
     for t in ("smoke_test_sigma.py", "smoke_test_suricata.py", "smoke_test_escu.py"):
         tp = DETGEN / "tests" / t
         if not tp.exists():
             continue
         try:
-            r = subprocess.run([sys.executable, str(tp)], capture_output=True, text=True, timeout=300, cwd=str(DETGEN))
+            r = subprocess.run([vpy, str(tp)], capture_output=True, text=True, timeout=300, cwd=str(DETGEN))
             if r.returncode != 0:
                 add(BLOCK, "B3-validate", f"{t} FAILED (rc={r.returncode}); real-tool rejected output: {(r.stdout+r.stderr).splitlines()[-3:]}")
             else:

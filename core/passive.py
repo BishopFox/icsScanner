@@ -19,6 +19,7 @@ CVE correlation step (exact vendor+model against the candidate corpus) lives in 
 from __future__ import annotations
 
 import copy as _copy
+import os
 import re
 import socket as _socket
 import struct
@@ -907,8 +908,10 @@ def parse_profinet_dcp_frame(frame: bytes) -> Optional[FingerprintResult]:
     if vendor_id is not None:
         out["pn_vendor_id"] = vendor_id
         out["pn_device_id"] = device_id
+    from core.fingerprint import lookup_profinet_vendor
+    pn_vendor = lookup_profinet_vendor(vendor_id)
     model = out.get("device_type") or out.get("station_name") or "PROFINET device"
-    return FingerprintResult(vendor="unknown", model=model, confidence="high",
+    return FingerprintResult(vendor=pn_vendor or "unknown", model=model, confidence="high",
                              method="profinet_dcp_passive", extra={"protocol": "profinet_dcp", **out})
 
 
@@ -974,6 +977,105 @@ def parse_bootp_frame(payload: bytes) -> Optional[FingerprintResult]:
 
 def _pa_bootp(pkt: dict) -> Optional[FingerprintResult]:
     return parse_bootp_frame(pkt["payload"])
+
+
+# DHCP message types (RFC 2132 opt 53) and PXE client system-architecture codes (RFC 4578 opt 93).
+_DHCP_MSG_TYPES = {1: "DISCOVER", 2: "OFFER", 3: "REQUEST", 4: "DECLINE", 5: "ACK",
+                   6: "NAK", 7: "RELEASE", 8: "INFORM"}
+_PXE_ARCH = {0: "x86 BIOS", 1: "NEC/PC98", 2: "EFI Itanium", 3: "DEC Alpha", 4: "Arc x86",
+             5: "Intel Lean Client", 6: "EFI IA32", 7: "EFI BC", 8: "EFI Xscale", 9: "EFI x86-64"}
+
+
+def parse_dhcp_frame(payload: bytes) -> Optional[FingerprintResult]:
+    """Parse a DHCP frame (RFC 2131) and fingerprint the client or server from its options (RFC 2132),
+    including PXE network-boot clients/servers (RFC 4578). Returns None for a non-DHCP / BOOTP-only /
+    malformed frame (parse_bootp_frame handles pure BOOTP). Passive identity only: vendor is left
+    'unknown' (the OUI backfill keys off the MAC) -- the DHCP vendor-class identifier is a boot/client
+    class string, not a hardware vendor, so it is never turned into a device vendor. PXE, when present,
+    is recorded as a secondary identity/asset-class hint (thin client, imaging host, or boot server),
+    not a confirmed vulnerability."""
+    if len(payload) < 240:
+        return None
+    op, htype, hlen = payload[0], payload[1], payload[2]
+    if op not in (1, 2) or htype != 1 or hlen != 6:         # BOOTREQUEST/REPLY over Ethernet
+        return None
+    if payload[236:240] != _BOOTP_MAGIC_COOKIE:             # no magic cookie -> not DHCP
+        return None
+
+    opts: dict[int, bytes] = {}
+    i, n = 240, len(payload)
+    while i < n:
+        o = payload[i]
+        if o == 0xFF:                                       # End
+            break
+        if o == 0x00:                                       # Pad
+            i += 1
+            continue
+        if i + 1 >= n:
+            break
+        ln = payload[i + 1]
+        val = payload[i + 2:i + 2 + ln]
+        if len(val) < ln:
+            break
+        opts[o] = val
+        i += 2 + ln
+
+    if 53 not in opts:                                      # no DHCP Message Type -> not DHCP
+        return None
+    msg_type = opts[53][0] if opts[53] else 0
+    role = "server" if op == 2 else "client"
+
+    def _s(b: bytes):
+        s = b.split(b"\x00", 1)[0].decode("latin-1", "replace").strip()
+        return s or None
+
+    hostname = _s(opts.get(12, b""))
+    vendor_class = _s(opts.get(60, b""))
+    tftp_server = _s(opts.get(66, b""))
+    bootfile = _s(opts.get(67, b""))
+    server_id = (".".join(str(x) for x in opts[54])
+                 if opts.get(54) and len(opts[54]) == 4 else None)
+    yiaddr = ".".join(str(b) for b in payload[16:20])
+    chaddr = payload[28:28 + hlen]
+    client_mac = ":".join(f"{b:02x}" for b in chaddr) if len(chaddr) == 6 else None
+
+    # PXE (RFC 4578): option 60 vendor-class beginning "PXEClient", or the PXE options 93/94/97.
+    pxe = bool(vendor_class and vendor_class.startswith("PXEClient")) or any(k in opts for k in (93, 94, 97))
+    arch = None
+    if 93 in opts and len(opts[93]) >= 2:
+        code = struct.unpack(">H", opts[93][:2])[0]
+        arch = _PXE_ARCH.get(code, f"arch-{code}")
+    guid = opts[97][1:].hex() if (97 in opts and len(opts[97]) == 17) else None
+
+    if pxe:
+        model = "PXE/proxyDHCP server" if op == 2 else "PXE boot client"
+    else:
+        model = "DHCP server" if op == 2 else "DHCP client"
+
+    extra = {
+        "protocol": f"dhcp-{role}", "role": role, "op": op,
+        "dhcp_message_type": _DHCP_MSG_TYPES.get(msg_type, str(msg_type)),
+        "hostname": hostname, "vendor_class": vendor_class,
+        "assigned_ip": yiaddr if op == 2 else None, "server_id": server_id,
+        "client_mac": client_mac,
+    }
+    if pxe:
+        extra.update({"pxe": True, "pxe_arch": arch, "pxe_client_guid": guid,
+                      "bootfile": bootfile, "tftp_server": tftp_server})
+    extra = {k: v for k, v in extra.items() if v is not None}
+    return FingerprintResult(vendor="unknown", model=model, confidence="low",
+                             method="dhcp_passive", extra=extra)
+
+
+def _pa_dhcp(pkt: dict) -> Optional[FingerprintResult]:
+    return parse_dhcp_frame(pkt["payload"])
+
+
+def _pa_bootp_dhcp(pkt: dict) -> Optional[FingerprintResult]:
+    """UDP 67/68 adapter: DHCP first (the common case), then legacy BOOTP. parse_dhcp_frame returns
+    None for a pure-BOOTP frame and parse_bootp_frame returns None for DHCP, so exactly one fires."""
+    p = pkt["payload"]
+    return parse_dhcp_frame(p) or parse_bootp_frame(p)
 
 
 # Dispatch tables: a parser is a candidate when EITHER the src or dst port matches (identity can ride a
@@ -1391,7 +1493,7 @@ def _pa_5000_tcp(pkt: dict) -> Optional[FingerprintResult]:
 
 _UDP_PORT_PARSERS: dict[int, Callable] = {
     44818: _pa_enip, 2222: _pa_enip,
-    67: _pa_bootp, 68: _pa_bootp,                       # BOOTP server/client (non-DHCP); co-occ w/ ENIP
+    67: _pa_bootp_dhcp, 68: _pa_bootp_dhcp,             # DHCP (incl. PXE, RFC 4578) + legacy BOOTP; co-occ w/ ENIP
 
     47808: _pa_bacnet,
     3671: _pa_knxnet,
@@ -1528,7 +1630,9 @@ def run_passive(pcap: Optional[str] = None, iface: Optional[str] = None,
                 window: float = 60.0, frames: Optional[Iterable[bytes]] = None,
                 matchers: Optional[dict] = None, detections_out: Optional[list] = None,
                 on_progress: Optional[Callable] = None, progress_interval: float = 1.0,
-                should_continue: Optional[Callable] = None) -> list:
+                should_continue: Optional[Callable] = None,
+                comm_baseline_learn: Optional[str] = None,
+                comm_baseline: Optional[str] = None) -> list:
     """Capture (offline pcap OR live SPAN/TAP OR a supplied frame iterable), dissect passively, and
     return a per-host DiscoveredDevice inventory. Transmits nothing. One of pcap/iface/frames selects
     the source; `window` bounds a live capture (seconds). When `matchers` (from
@@ -1536,12 +1640,31 @@ def run_passive(pcap: Optional[str] = None, iface: Optional[str] = None,
     also tested against the check corpus' detection_hints and matches are appended to detections_out —
     the native Observed-Activity path, still zero-transmit. `should_continue`, if given, is polled once
     per frame; when it returns False the capture stops early and the inventory gathered so far is
-    returned (cooperative cancellation for a long offline pcap or an open-ended live capture)."""
+    returned (cooperative cancellation for a long offline pcap or an open-ended live capture).
+    `comm_baseline_learn` (a path) learns a per-asset communication baseline from this capture and
+    writes it there; `comm_baseline` (a path) instead loads that baseline and appends deviation
+    detections (new talker/service, off-hours, volumetric) to detections_out. When `matchers` are also
+    armed, the baseline gains a command-level signal: the per-packet detections are fed to the tracker,
+    so learning records each asset's control commands and evaluating flags a command an asset never
+    received in the baseline (with that check's ATT&CK id). The two baseline modes are mutually
+    exclusive; see core/comm_baseline.py."""
     reset_tls_flows()   # fresh TLS reassembly state per run
     # (ts, frame) source: real packet time for a pcap, capture time live, None for a frame iterable.
     if frames is not None:
         timed: Iterable[tuple] = ((None, f) for f in frames)
     elif pcap is not None:
+        # Validate the path here so a missing/unreadable capture is a clear error, not a silent empty
+        # inventory. The low-level readers (_iter_pcap_frames/capture_pcap) are fail-closed by contract
+        # -- they yield nothing on any read error so the scan loop can't crash -- which means a bad path
+        # is otherwise indistinguishable from a valid-but-empty capture. The CLI and the web discovery
+        # job both surface this exception to the operator.
+        if not os.path.isfile(pcap):
+            raise FileNotFoundError(
+                f"capture file not found: {pcap!r}. Give the path as seen by the host running "
+                f"icsScanner; under WSL a Windows path such as D:\\captures\\x.pcap must be written "
+                f"as its mount path, e.g. /mnt/d/captures/x.pcap.")
+        if not os.access(pcap, os.R_OK):
+            raise PermissionError(f"capture file is not readable: {pcap!r}")
         timed = capture_pcap_timed(pcap)
     elif iface is not None:
         timed = ((time.time(), f) for f in capture_live(iface, window))
@@ -1555,6 +1678,17 @@ def run_passive(pcap: Optional[str] = None, iface: Optional[str] = None,
         if matchers.get("behavioral"):
             tracker = BehavioralTracker(matchers["behavioral"])  # volumetric/stateful detections
 
+    comm_tracker = None
+    if comm_baseline_learn or comm_baseline:
+        from core.comm_baseline import CommBaselineTracker, load_comm_baseline
+        base = None
+        if comm_baseline:
+            base = load_comm_baseline(comm_baseline)
+            if base is None:   # evaluate mode needs a real baseline -- a bad path is an error, not a silent learn
+                raise FileNotFoundError(
+                    f"communication baseline not found or unreadable: {comm_baseline!r}")
+        comm_tracker = CommBaselineTracker(baseline=base)
+
     inventory: dict = {}
     last_progress = time.time()
     for ts, frame in timed:
@@ -1563,8 +1697,13 @@ def run_passive(pcap: Optional[str] = None, iface: Optional[str] = None,
         pkt = decap(frame)
         if pkt is None:
             continue
+        if comm_tracker is not None:
+            comm_tracker.feed(pkt, ts)   # communication-baseline flow signals, independent of matchers
         if match_frame is not None:
-            detections_out.extend(match_frame(pkt, ts, matchers))
+            dets = match_frame(pkt, ts, matchers)
+            detections_out.extend(dets)
+            if comm_tracker is not None:
+                comm_tracker.observe_detections(dets)   # command-level baseline signal + ATT&CK ids
             if tracker is not None:
                 tracker.feed(pkt, ts)
         routed = dispatch(pkt)
@@ -1581,6 +1720,11 @@ def run_passive(pcap: Optional[str] = None, iface: Optional[str] = None,
             last_progress = time.time()
     if tracker is not None:
         detections_out.extend(tracker.emit())  # evaluate volumetric thresholds at end of capture
+    if comm_tracker is not None:
+        if comm_baseline_learn:
+            comm_tracker.save(comm_baseline_learn)   # learn mode: persist the profile
+        elif detections_out is not None:
+            detections_out.extend(comm_tracker.emit())  # evaluate mode: deviation detections
     return list(inventory.values())
 
 

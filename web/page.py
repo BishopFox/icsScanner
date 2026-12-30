@@ -318,9 +318,6 @@ INDEX_HTML = """<!doctype html>
   details.notice-light[open] > summary.notice-head { margin-bottom: 14px; }
   .notice-light .notice-head svg.notice-chevron { width: 16px; height: 16px; margin-left: auto; transition: transform 0.15s ease; }
   details.notice-light[open] > summary.notice-head svg.notice-chevron { transform: rotate(180deg); }
-  .footer-links { text-align: center; margin: 0 0 20px; font-size: 0.75rem; letter-spacing: 0.04em; }
-  .footer-links a { color: var(--teal); text-decoration: none; }
-  .footer-links a:hover { text-decoration: underline; }
 
   /* ── Tabs, restyled to Bishop Fox's underline-tab treatment (same #tab-*-btn IDs/JS) ──── */
   .tab-switch { display: flex; padding: 0 4px; background: var(--panel-in); border-bottom: 1px solid var(--hairline); overflow-x: auto; }
@@ -872,7 +869,6 @@ targets:
   </div>
 
   <footer id="check-count-footer">&hellip;</footer>
-  <div class="footer-links"><a href="#credits-notice" onclick="var d=document.getElementById('credits-notice'); if(d) d.open=true;">Credits &amp; CVEs</a></div>
 
   <div class="notice-light" id="full-warning-notice">
     <div class="notice-head">
@@ -1577,9 +1573,16 @@ async function pollDiscoveryJob(jobId) {
           const sarifLink = (job.findings && job.findings.length)
             ? ` &middot; <a href="/api/discover-jobs/${jobId}/report.sarif" download>Download SARIF</a>`
             : '';
+          // Observed-activity detections (e.g. a pcap of attack traffic) export separately from the
+          // CVE findings: OCSF Detection Finding + SARIF. Shown only when the run produced detections.
+          const detLinks = (job.detections && job.detections.total)
+            ? ` &middot; <a href="/api/discover-jobs/${jobId}/detections.ocsf.json" download>Detections (OCSF)</a>` +
+              ` &middot; <a href="/api/discover-jobs/${jobId}/detections.sarif" download>Detections (SARIF)</a>`
+            : '';
           dl.innerHTML = job.devices.length
             ? `<a href="/api/discover-jobs/${jobId}/report.html" download>Download HTML report</a> &middot; ` +
-              `<a href="/api/discover-jobs/${jobId}/report.csv" download>Download CSV</a>` + sarifLink
+              `<a href="/api/discover-jobs/${jobId}/report.pdf" download>Download PDF</a> &middot; ` +
+              `<a href="/api/discover-jobs/${jobId}/report.csv" download>Download CSV</a>` + sarifLink + detLinks
             : '';
         }
       } else {

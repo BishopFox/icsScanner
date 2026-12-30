@@ -1,0 +1,73 @@
+# AutomationDirect STRIDE SGW-MB Modbus-gateway web-interface identity fingerprint. Unauthenticated,
+# read-only (single GET of the public login page), FINGERPRINT_ONLY. Firmware-confirmed 2026-12-26 by
+# unblob-extracting the official image sgw-mb1511-v3.6.005.zip (SGW-MB1511-T, nested .ky -> UBI ->
+# UBIFS). The GoAhead web server (usr/local/Goahead/goahead) serves a form-login UI:
+#   usr/local/Goahead/route.txt:
+#       route uri=/login_v3.5.html                         <- public, no auth
+#       route uri=/ auth=form handler=continue redirect=401@/login_v3.5.html
+#   usr/local/Goahead/web/login_v3.5.html:
+#       <title>Gateway web management system</title> ... <img src="stridelogo.gif"> ...
+#       <form method="post" action="/action/login">
+# So GET /login_v3.5.html returns the login page without credentials. The title alone is generic;
+# `stridelogo.gif` is the STRIDE-specific element, so the fingerprint requires BOTH together.
+#
+# SAFE BY CONSTRUCTION: fetches ONLY GET /login_v3.5.html (the static public login form). It issues
+# none of the gateway's state-changing actions (/action/login, /action/factory_settings, config pages)
+# -- those are POST handlers behind form auth. Identity only: it reports that the device IS a STRIDE
+# SGW-MB gateway, not that any configuration gap is live. No cve_id.
+#
+# RELATED (not armed here): the shipped usr/local/Goahead/auth.txt defines a documented `admin` account
+# with role `user` (view-only) and an UNDOCUMENTED `Diagnosis` account with role `administrator`
+# (manage), plus a stock shared TLS keypair (self.crt/self.key, CN=localhost O=Example.com). Those are
+# a coordinated-disclosure item, tracked in lab-notes/disclosures/, NOT a check -- no default-credential
+# probe is armed off an uncracked hash.
+check_id: http-stride-sgw-mb-web-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "AutomationDirect"
+  product: "STRIDE SGW-MB1511 / SGW-MB1512 / SGW-MB1524 Modbus gateway (GoAhead web UI)"
+params:
+  path: "/login_v3.5.html"
+  body_regex: '(?=.*<title>Gateway web management system</title>)(?=.*stridelogo\.gif)'
+  success_status: 200
+  https: false
+  default_port: 80
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response from a STRIDE SGW-MB Modbus-gateway GoAhead login page: the login HTML carries BOTH the 'Gateway web management system' title AND a reference to stridelogo.gif. The title alone is generic; the stridelogo.gif asset is the STRIDE-specific element, so both are required together."
+    match: all
+    patterns:
+      - context: response
+        regex: '<title>Gateway web management system</title>'
+      - context: response
+        regex: 'stridelogo\.gif'
+  broad:
+    description: "Any HTTP response referencing the STRIDE gateway login asset or the generic gateway-management title -- STRIDE SGW-MB device-identification class."
+    match: any
+    patterns:
+      - context: response
+        regex: 'stridelogo\.gif'
+      - context: response
+        regex: '<title>Gateway web management system</title>'
+references:
+  - "Firmware-confirmed 2026-12-26: AutomationDirect official image sgw-mb1511-v3.6.005.zip (SGW-MB1511-T), unblob-extracted -- usr/local/Goahead/web/login_v3.5.html serves <title>Gateway web management system</title> plus <img src=stridelogo.gif>; usr/local/Goahead/route.txt has `route uri=/login_v3.5.html` (public, no auth) and `route uri=/ ... redirect=401@/login_v3.5.html`. See lab-notes/automationdirect-firmware-sweep-2026-12-26.md."
+  - "Default web login per the STRIDE Modbus Gateway user manual (SGW-USER-M): admin/admin. Hidden Diagnosis administrator account tracked for coordinated disclosure, not armed here."
+description: >
+  Unauthenticated identity fingerprint for AutomationDirect STRIDE SGW-MB1511/1512/1524 Modbus
+  gateways running the GoAhead web UI. A single read-only GET /login_v3.5.html returns the public login
+  page, whose title is 'Gateway web management system' and which loads the STRIDE-specific
+  stridelogo.gif; matching both identifies the device as a STRIDE SGW-MB gateway (FINGERPRINT_ONLY) for
+  inventory. Benign: the login page is served read-only without credentials, and this check touches
+  none of the gateway's POST action handlers. No cve_id: device identity is not a vulnerability; the
+  undocumented Diagnosis administrator account and shared TLS key on this device are tracked separately
+  as a coordinated-disclosure item. HTTP/80 is the manual's default; HTTPS is optional on the same UI.

@@ -1,0 +1,59 @@
+# Candidate stub — ICSA build-queue sweep 2026-12-24 (scripts/csaf_coverage_gap.py). NOT executable
+# (no `kind`). DPS Telecom NetGuardian832-G5 (NetGuardian 832A G5) remote telemetry unit, CISA
+# ICSA-26-351-02 (released 2026-12-17), reported by Dylan Golden.
+#
+# WHY A CANDIDATE, NOT ARMED: no served identity marker is in hand (the advisory gives no HTTP
+# banner/title, no SNMP sysObjectID, and no ports; no NetGuardian firmware is in the ingest), so the
+# FINGERPRINT_ONLY bar is unmet. The findings are memory corruption, auth bypass, default/shared
+# credentials, and unauthenticated DNP3/DCP control — all exploit-requiring or state-changing, which
+# stay human-invoked even once a marker exists. The G5 is END-OF-LIFE: DPS Telecom will ship no fix,
+# so there is no fixed-version gate to build toward.
+#
+# THE FINDING (16 CVEs; affected NetGuardian832-G5 >=v5.0B through <=v5.6I.0093; NO fix, EOL). CVSS
+# copied from the advisory, never re-scored. Representative + notable:
+#   CVE-2026-134911  CWE-290 authentication bypass by spoofing (web admin): CVSS3.1 9.8
+#                    AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (CVSS4 9.3). UNAUTH remote full control.
+#   CVE-2026-149190  CWE-347 improper signature verification (firmware): CVSS3.1 8.8 PR:L.
+#   CVE-2026-140328  CWE-787 OOB write in DCP processing: 8.2 AV:N PR:N. CVE-2026-144495 CWE-121
+#                    stack overflow (web): 8.2 AV:N PR:N. CVE-2026-140438 CWE-306 missing auth (DCP):
+#                    8.2 AV:N PR:N.
+#   CVE-2026-134906  CWE-256 plaintext/nonunique default admin + SNMP creds: 7.5 AV:N PR:N.
+#   Crypto/exposure: CVE-2026-141678 CWE-319 cleartext transmission 7.5; CVE-2026-146742 CWE-327
+#                    weak crypto 7.5; CVE-2026-146745 / CVE-2026-147469 / CVE-2026-146852 CWE-321
+#                    hard-coded key (7.5 / 7.5 / 6.2); CVE-2026-144494 CWE-125 OOB read (diag) 6.5
+#                    PR:L; CVE-2026-147468 CWE-306 unauth DNP3 control 6.5; CVE-2026-147462 CWE-770
+#                    uncontrolled resource/DoS 5.3; CVE-2026-140439 CWE-190 integer overflow 5.4 PR:L;
+#                    CVE-2026-134590 CWE-121 SSH stack overflow (advisory says unauth but vector AV:L).
+# (Advisory header mislabels the count as "12 Vulnerabilities" / v3 9.8; 16 CVEs are listed. A few
+# description-vs-vector mismatches exist — 134590/146852 AV:L, 147462 PR:N — recorded as printed.)
+# TO RE-ARM: obtain a NetGuardian 832A G5 served marker (web login title/server banner, or an SNMP
+# sysDescr/sysObjectID) from firmware or a lab unit; then a read-only identity fingerprint is
+# buildable. The memory-corruption / auth-bypass / unauth-DNP3-control exploitation stays standalone.
+
+check_id: candidate-dps-telecom-netguardian832-g5-icsa-26-351-02
+protocol: http
+cve_id: CVE-2026-134911
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (9.8 CRITICAL) — CVE-2026-134911 per CISA ICSA-26-351-02; representative of 16 CVEs, see description. Scores copied from the advisory, never re-scored."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "DPS Telecom"
+  product: "NetGuardian 832A G5 remote telemetry unit"
+description: >
+  DPS Telecom NetGuardian832-G5 (NetGuardian 832A G5) RTU, CISA ICSA-26-351-02: sixteen
+  vulnerabilities enabling full device takeover, including an unauthenticated web-admin
+  authentication bypass (CVE-2026-134911, 9.8), unsigned firmware update (CVE-2026-149190), stack/
+  heap memory corruption in SSH / HTTP / DCP processing (CVE-2026-134590, -140328, -144495, -144494),
+  nonunique default admin + SNMP credentials and plaintext password storage (CVE-2026-134906),
+  hard-coded / weak cryptographic keys (CVE-2026-146745, -147469, -146852, -146742), cleartext
+  transmission (CVE-2026-141678), and unauthenticated DNP3 control when enabled (CVE-2026-147468).
+  Affected firmware >=v5.0B through <=v5.6I.0093; the G5 is end-of-life and DPS Telecom will ship no
+  fix. Candidate only — no served identity marker confirmed (no HTTP/SNMP marker in the advisory, no
+  firmware in the ingest), and the exploitation paths are memory corruption / auth bypass / unauth
+  protocol control, kept out of any auto-armed check by project convention.
+advisory_url: "https://www.cisa.gov/news-events/ics-advisories/icsa-26-351-02"
+references:
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-351-02"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-134911"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-149190"

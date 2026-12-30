@@ -1,0 +1,69 @@
+# PROMOTED 2026-12-22 from candidate stub
+# (checks/candidates/CVE-2021-39245-altus-nexto-hadron-hardcoded-http-credentials.yaml). Uses the
+# standard checks/http/native/basic_auth_default_creds.py executor (same pattern as the Phoenix
+# Contact and Eaton Green Motion Basic-Auth checks).
+#
+# Finding (CVE-2021-39245): Altus Nexto / Nexto Xpress / Hadron Xtorm PLCs ship a hardcoded HTTP
+# Basic Auth credential altus:nexto1234 in /etc/lighttpd/lighttpd-auth.conf, gating /getlogs.cgi;
+# the advisory states it cannot be changed through the device UI. Credential, endpoint, and the
+# Basic-Auth mechanism are confirmed from the original SEC Consult disclosure (SA-20210819-0).
+#
+# PORT/SCHEME NOTE: the advisory confirms the credential, the /getlogs.cgi path, and that the web
+# server is lighttpd, but does not state the port or TLS. Plain HTTP on 80 is the lighttpd default
+# assumed here; a deployment serving the WBM over HTTPS would need an https:true sibling. The
+# credential set is the confirmed finding; the transport default is the only assumed field.
+#
+# A second, CHAINED CVE on the same endpoint (CVE-2021-39244, authenticated command injection in
+# /getlogs.cgi's tcpdump feature) is NOT implemented here -- this check confirms the hardcoded
+# credential only, no follow-on injection.
+
+check_id: http-altus-nexto-hadron-getlogs-hardcoded-basic-auth
+protocol: http
+kind: native
+module: checks.http.native.basic_auth_default_creds
+destructive: true
+risk_reason: ["login"]  # single HTTP Basic Auth attempt, no device write
+cve_id: CVE-2021-39245
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N (7.5 HIGH)"
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Altus Sistemas de Automacao"
+  product: "Nexto (NX30xx/NX5xxx) / Nexto Xpress (XP3xx) / Hadron Xtorm (HX3040) PLC"
+params:
+  credentials:
+    - ["altus", "nexto1234"]
+  path: "/getlogs.cgi"
+  https: false
+  default_port: 80
+  success_status: 200
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0812
+  analytic_story: "ICS Default Credentials"
+  narrow:
+    description: "This scanner's own HTTP Basic Auth header carrying the hardcoded credential (altus:nexto1234) against /getlogs.cgi -- the base64 is the module's own encoding of altus:nexto1234"
+    match: all
+    patterns:
+      - context: request
+        regex: "GET /getlogs\\.cgi"
+      - context: request
+        regex: "Authorization: Basic YWx0dXM6bmV4dG8xMjM0"
+  broad:
+    description: "Any HTTP Basic Auth attempt against /getlogs.cgi on this device -- the vulnerability class (a hardcoded, non-changeable Basic-Auth credential on the Altus lighttpd endpoint), not the specific guessed value"
+    patterns:
+      - context: request
+        regex: "Authorization: Basic "
+references:
+  - "SEC Consult SA-20210819-0, Multiple critical vulnerabilities in Altus Nexto and Hadron series, https://seclists.org/fulldisclosure/2021/Aug/21"
+  - "https://sec-consult.com/vulnerability-lab/advisory/critical-vulnerabilities-in-altus-sistemas-de-automacao-products/"
+description: >
+  Altus Nexto, Nexto Xpress, and Hadron Xtorm PLCs ship a hardcoded HTTP Basic Auth credential,
+  altus:nexto1234, in /etc/lighttpd/lighttpd-auth.conf gating the /getlogs.cgi endpoint --
+  CVE-2021-39245, confirmed from the original SEC Consult disclosure. The credential cannot be
+  changed through the device UI. Fixed in firmware v1.11.2.0 (XP/NX5xxx) and v1.9.1.0
+  (NX3010/3020/3030), both ~August 2021; earlier firmware is affected. The fix version differs by
+  sub-series and there is no wire-level way to tell the sub-series apart, so the check is not
+  version-gated; it confirms the hardcoded credential on identity match. A chained authenticated
+  command injection (CVE-2021-39244) on the same endpoint is out of scope for this check.

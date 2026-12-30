@@ -1,0 +1,66 @@
+# Honeywell XL Web II controller web-UI identity fingerprint. Unauthenticated, read-only (single
+# GET /standard/default.php), FINGERPRINT_ONLY. The login panel serves a page whose title carries
+# "Honeywell XL Web Controller" -- a definitive product marker, confirmed via the author-verified
+# ProjectDiscovery nuclei template http/exposed-panels/honeywell-xl-web-controller.yaml (same
+# GET /standard/default.php + title match). Benign identity, no credential submitted, no secret
+# disclosed.
+#
+# DELIBERATELY NO cve_id ON THIS CHECK. The XL Web II line carries ICSA-17-033-01 CVEs --
+# CVE-2017-5140 (clear-text password storage) and CVE-2017-5143 (unauthenticated path traversal) --
+# but identifying the login panel is NOT the clear-text-password finding, so claiming a CVE here
+# would over-state what the GET proves. This follows the pure-identity fingerprint pattern
+# (multitech-mpower / davis-weatherlinkip / teledyne-isco): the check recovers the device identity
+# for inventory, and CVE correlation against ICSA-17-033-01 is left to the corpus layer -- the
+# research record candidates/honeywell-xl-web-ii-hardcoded-password.yaml keeps cve_id CVE-2017-5140.
+# The actual CVE-2017-5140 mechanism (the withheld "remad-1234" modem-settings JS disclosure) is
+# unbuildable from public sources, and this check never attempts it or the CVE-2017-5143 traversal.
+#
+# SCHEME: HTTP/80 (the nuclei template and the XL Web II panels are plain HTTP). Clone with
+# https:true / default_port:443 if a TLS-fronted deployment is observed.
+check_id: http-honeywell-xl-web-ii-web-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Honeywell International"
+  product: "XL Web II controller (XL1000C500 / XLWeb 500)"
+params:
+  path: "/standard/default.php"
+  body_regex: 'Honeywell XL Web'
+  success_status: 200
+  https: false
+  default_port: 80
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response from /standard/default.php carrying the Honeywell XL Web Controller panel title -- identifies the device as a Honeywell XL Web II building-automation controller (XL1000C500 / XLWeb 500)."
+    patterns:
+      - context: response
+        regex: 'Honeywell XL Web'
+  broad:
+    description: "A request to the Honeywell XL Web II panel path GET /standard/default.php -- the XL Web II device-identification / panel-fingerprinting class."
+    patterns:
+      - context: request
+        regex: 'GET /standard/default\.php'
+references:
+  - "https://www.cisa.gov/news-events/ics-advisories/icsa-17-033-01"
+  - "https://github.com/projectdiscovery/nuclei-templates/blob/main/http/exposed-panels/honeywell-xl-web-controller.yaml"
+  - "https://rupp.it/SA-Honeywell_XL_WEB_II_Controller.html"
+description: >
+  Unauthenticated identity fingerprint for Honeywell XL Web II building-automation controllers
+  (XL1000C500 XLWebExe-2-01-00 and prior, XLWeb 500 XLWebExe-1-02-08 and prior). A single read-only
+  GET /standard/default.php returns the controller's login page, whose title carries the
+  "Honeywell XL Web Controller" product marker (confirmed via the author-verified ProjectDiscovery
+  nuclei template). Matching that marker identifies the device as a Honeywell XL Web II controller
+  (FINGERPRINT_ONLY) for inventory and ICSA-17-033-01 correlation (CVE-2017-5140 clear-text password
+  storage, CVE-2017-5143 unauthenticated path traversal). Benign: no credential is submitted and no
+  secret is disclosed. The check carries no cve_id of its own -- panel identity is not the
+  clear-text-password finding -- and it never attempts the withheld remad-1234 disclosure or the
+  CVE-2017-5143 traversal. HTTP/80 primary; clone https:true/443 for a TLS-fronted deployment.

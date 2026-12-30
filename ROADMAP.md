@@ -44,8 +44,9 @@ Working today:
   no TAXII) to tag a CVE with public advisory and campaign context.
 - Detection export (Sigma, Splunk ESCU, Suricata, Zeek) generated from the check corpus
   and gated against benign traffic.
-- A command-line interface, a localhost web UI, and reporting (HTML, CSV, JSON, and SARIF 2.1.0)
-  with CISA CPG and NIST CSF mapping.
+- A command-line interface, a localhost web UI, and reporting (HTML, CSV, JSON, SARIF 2.1.0,
+  OCSF 1.3.0, and PDF) with CISA CPG and NIST CSF mapping, and a run-to-run diff of what appeared,
+  changed, or cleared since the last scan.
 - A packaged install (pyproject, console entry point) with continuous integration.
 - A detection coverage matrix ([COVERAGE.md](COVERAGE.md), generated from the code by
   `scripts/coverage_matrix.py`) and a limitations page ([LIMITATIONS.md](LIMITATIONS.md))
@@ -79,24 +80,50 @@ than new coverage.
   for exactly that reason), and deeper per-device vendor/model decode from the traffic already
   recognized.
 - Expanding the zero-transmit passive listen mode. The `discover passive` listen mode (bind one's own
-  interface, send nothing, and record only what devices announce unsolicited) currently covers ARP,
-  RaSTA, and Sparkplug-B. A discovery-surface sweep identified the self-announcing protocols that are
-  additive to it, most of which already have validated sniff parsers to reuse: a Tier 1 that is
-  strictly zero-transmit (broadcast or switch-flooded L2 multicast — LLDP, CDP, PROFINET-DCP, GOOSE,
-  Sampled Values, BACnet broadcast, BOOTP/DHCP, PTP) and a Tier 2 reached by a single benign IGMP
-  membership join (EtherNet/IP implicit I/O, KNXnet/IP routing, OPC UA PubSub, mDNS). A single join is
-  permitted for listen — it is one standard packet, not a probe, and no inventory leaves the host — so
-  both tiers are in scope; the listener still sends nothing else.
+  interface, send nothing, and record only what devices announce unsolicited) now covers, beyond ARP,
+  RaSTA, and Sparkplug-B, a Tier 1 of strictly zero-transmit self-announcements (LLDP, CDP,
+  PROFINET-DCP, GOOSE, Sampled Values, PTP, BACnet I-Am, and BOOTP/DHCP with PXE tagging) and a Tier 2
+  reached by a single benign IGMP membership join (OPC UA PubSub, mDNS). A single join is one standard
+  packet, not a probe, and no inventory leaves the host. The listeners reuse the validated sniff
+  parsers and fail closed without raw-socket capability. What remains is the deferred set whose request
+  layout no public source documents — notably Beckhoff ADS 48899 broadcast, held until a real capture
+  settles it rather than guessing against a service documented to crash on a malformed datagram.
 - Live-hardware validation of probes currently verified only against mocks.
 - A check-authoring guide and a growing public test suite, so contributors can add checks
   without weakening the safety and disclosure rules.
 - Threat-intelligence correlation, as a consumer rather than a producer. Offline STIX bundle
-  ingest, the ATT&CK-for-ICS technique on every check and generated detection, and KEV/EPSS
-  correlation are in; the remaining steps are live TAXII polling (held back to keep the
-  zero-transmit/offline posture, so it stays a deliberate follow-on) and optional alignment with
-  open OT signature sets. icsScanner does not run a threat-intelligence team and does not produce
-  intelligence or attribution. This lane is correlation of open, authoritative sources against the
-  inventory and the check corpus, nothing more.
+  ingest, the ATT&CK-for-ICS technique on every check and generated detection, KEV/EPSS correlation,
+  per-device threat-intel highlighting (which discovered hosts carry CVE-linked or ATT&CK-technique-
+  linked intel), and a TAXII 2.1 poller are in. The poller is a maintainer-side pre-stage adapter: it
+  polls on a connected analyst box and stages a STIX bundle the offline tool loads, so the operator
+  scan path still sends nothing. That is the same posture the CSAF/EUVD/JVN adapters already use, not
+  a relaxation of the offline guarantee. The open remainder is thin: little OT-specific CVE-linked
+  content is free over TAXII, so the richest sources stay the ones already consumed (CSAF, KEV, EPSS,
+  EUVD, JVN); optional alignment with open OT signature sets is the other step. icsScanner does not run
+  a threat-intelligence team and does not produce intelligence or attribution. The ATT&CK-technique
+  device join is class-level correlation ("this technique is used against this kind of device"), never
+  attribution of a host to an actor. This lane is correlation of open, authoritative sources against
+  the inventory and the check corpus, nothing more.
+
+- **Updatable detection content, decoupled from releases.** Landed: the tool resolves its check
+  corpus at runtime from a versioned content pack (an installed pack or an environment override,
+  falling back to the in-tree corpus), `icsscanner content build/install/update` manages it, and the
+  release build attaches the pack to the GitHub Release so `content update` refreshes detections in
+  place between engine releases. Packs stay held to the same benign-traffic validation before publish.
+- **Scheduled runs.** The command line can schedule recurring zero-transmit discovery
+  (`icsscanner schedule`), for a standing passive inventory or a periodic re-scan; schedules run under
+  an external cron or systemd timer the tool prints a snippet for, never a daemon or a crontab it edits.
+  Only the zero-transmit modes are schedulable today — an unattended run must not emit probes without
+  the per-run consent gate, so scheduling active or destructive checks waits until that consent flow is
+  designed. A web UI for managing schedules is the remaining piece.
+- **Reporting.** The run-to-run comparison (what appeared, changed, or cleared since the last scan, for
+  both findings and the device inventory) and the OCSF and PDF outputs have landed. What remains on this
+  lane is an executive summary and deeper drill-down, without changing what a finding claims.
+- **Automated feed refresh.** Landed: `scripts/update_feeds.py` is the single maintainer-side entry
+  point that refreshes the bundled KEV, EPSS, CSAF-index, STIX, and ODVA caches from their
+  authoritative sources, with an optional weekly CI job that opens a pull request when the tracked data
+  changes. It runs on a connected maintainer box, the same posture as the TAXII poller; the operator
+  scan path still sends nothing.
 
 ## Longer-term and exploratory
 

@@ -86,6 +86,30 @@ confidence: high
 fingerprint_precondition:
   vendor: "ICS Electronics"
   product: "8064"
+# detection_hints added 2026-12-23: detection-only. The active actuation is deliberately a
+# safety-critical standalone tool (above), never an auto-armed check -- but a detection rule for an
+# attacker switching relays is pure defensive value and needs no active check. Patterns key only on
+# confirmed fields (Rly.html submits rly1..rly16 via GET /cgi); the chain= query param seen on the
+# sibling control.html page is NOT assumed here. A relay switch is a control action, not routine
+# polling, so flagging it clears the benign-traffic bar.
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0855  # Unauthorized Command Message
+  analytic_story: "ICS Unauthorized Command Execution"
+  narrow:
+    description: "An unauthenticated relay-control submission to the 8064: GET /cgi carrying a rly1..rly16 channel field, which Rly.html's form submits with no auth field of any kind"
+    match: all
+    patterns:
+      - context: request
+        regex: "GET /cgi\\?"
+      - context: request
+        regex: "rly(1[0-6]|[1-9])="
+  broad:
+    description: "Any request to the 8064's /cgi endpoint -- the vulnerability class (no authentication gates direct physical relay actuation), not one specific channel or state"
+    patterns:
+      - context: request
+        regex: "GET /cgi\\?"
 references:
   - "https://www.icselect.com/vxi11_install.html"
   - "https://www.icselect.com/pc_files/ICS_8064R7_AUdate.zip — official 8064 (Ethernet-to-Relay Interface) firmware update package, extracted and read directly (Rly.html)"

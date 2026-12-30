@@ -1,0 +1,80 @@
+# Hitachi HX-RIO3 remote-I/O network-adapter web-interface identity fingerprint. Unauthenticated,
+# read-only (single GET of the root page), FINGERPRINT_ONLY. Firmware-confirmed 2026-12-26 by
+# unblob-extracting the official Hitachi Industrial images (hitachi-industrial.eu) for the RIO3 Modbus
+# couplers. The adapter runs an embedded lwIP/1.3.1 HTTP server; the page served at / (confirmed by the
+# embedded `<!-- saved from url=(0021)http://192.168.1.232/ -->` comment) is the management UI shell:
+#   RIO3-MBT (Hitachi_RIO3-MBT(GN-9289)_INA_Rev1011): a frameset
+#       <title>Hitachi  Network Adapter</title>
+#       <frame src="./index_files/menu.htm" ...> <frame src="./network_adapter.cgi" name="main" ...>
+#   RIO3-MBTL: same frameset + <title>Hitachi  Network Adapter</title> (and a RIO3-specific content page
+#       <title>Hitachi RIO3 Network Adapter</title>).
+#   RIO3-CP3MBT (newer Rev3008): an iframe layout at / referencing ./network_adapter.cgi + ./index_files/.
+#
+# OEM NOTE (why the Hitachi title is required, not just the UI structure): the HX-RIO3 couplers are
+# rebadged Crevis FnIO network adapters -- the MBTL image still carries <title>Crevis FnIO Network
+# Adapter</title> and a windows-949 (Korean) charset. The network_adapter.cgi + index_files/menu.htm
+# structure alone therefore also matches Crevis FnIO and other Crevis OEM rebrands, so it is NOT
+# Hitachi-specific on its own. This check requires a Hitachi-branded <title>...Network Adapter</title>
+# (which the regex `Hitachi[^<]*Network Adapter` matches for the "Hitachi", "Hitachi RIO3" and
+# "Hitachi-IES" variants but NOT for "Crevis FnIO") TOGETHER with the network_adapter.cgi UI marker.
+# Do not loosen to the structure marker alone.
+#
+# SAFE BY CONSTRUCTION: fetches ONLY GET / (the static public UI shell). It issues none of the device's
+# CGI handlers (network_adapter.cgi, io_input.cgi, expansion_slot.cgi). Identity only: it reports that
+# the device IS a Hitachi HX-RIO3 network adapter, not that any configuration gap is live. No cve_id.
+#
+# RELATED (not here): the PROFINET couplers (RIO3-PNA/PNAL) carry default DCP station name "rio3-pna-00"
+# and vendor "HITACHI"; the project's existing core/fingerprint.py:probe_profinet_dcp and the
+# zero-transmit DCP listener in core/discovery.py cover that transport generically. See
+# lab-notes/hitachi-firmware-sweep-2026-12-26.md.
+check_id: http-hitachi-hx-rio3-network-adapter-web-identity-fingerprint
+protocol: http
+kind: native
+module: checks.http.native.unauthenticated_http_body_get
+destructive: false
+disclosure_status: public
+confidence: high
+fingerprint_precondition:
+  vendor: "Hitachi Industrial Equipment Systems (Hitachi-IES)"
+  product: "HX-RIO3 series remote-I/O network adapter, Modbus-TCP coupler (lwIP web UI; OEM base Crevis FnIO)"
+params:
+  path: "/"
+  body_regex: '(?=.*<title>Hitachi[^<]*Network Adapter</title>)(?=.*network_adapter\.cgi)'
+  success_status: 200
+  https: false
+  default_port: 80
+  timeout: 5.0
+detection_hints:
+  transport: tcp
+  app_protocol: http
+  mitre_attack_id: T0846  # Remote System Discovery / asset identification
+  analytic_story: "ICS Asset Identification"
+  narrow:
+    description: "HTTP response from a Hitachi HX-RIO3 network adapter: the root UI shell carries BOTH a Hitachi-branded '...Network Adapter' title AND the network_adapter.cgi UI marker. The title discriminates the Hitachi rebrand from the Crevis FnIO OEM base (which titles the same UI 'Crevis FnIO Network Adapter'); both markers are required together."
+    match: all
+    patterns:
+      - context: response
+        regex: '<title>Hitachi[^<]*Network Adapter</title>'
+      - context: response
+        regex: 'network_adapter\.cgi'
+  broad:
+    description: "Any HTTP response carrying a Hitachi-branded RIO3 network-adapter title or the Hitachi HX-RIO3 series string -- Hitachi HX-RIO3 device-identification class (Hitachi-specific markers only, to exclude the Crevis FnIO OEM base)."
+    match: any
+    patterns:
+      - context: response
+        regex: '<title>Hitachi RIO3 Network Adapter</title>'
+      - context: response
+        regex: 'Hitachi Remote I/O HX-RIO3 series'
+references:
+  - "Firmware-confirmed 2026-12-26: Hitachi official images (hitachi-industrial.eu) RS2970_RIO3-MBT (Hitachi_RIO3-MBT(GN-9289)_INA_Rev1011) and RS2971_RIO3-MBTL, unblob-extracted -- lwIP/1.3.1 server, root frameset <title>Hitachi  Network Adapter</title> with frame src ./network_adapter.cgi, confirmed served at / by the embedded saved-from-url comment. RIO3-MBTL also carries the OEM <title>Crevis FnIO Network Adapter</title>. See lab-notes/hitachi-firmware-sweep-2026-12-26.md."
+  - "PROFINET couplers RIO3-PNA(GN-9287)/PNAL(GL-9087): default DCP station name rio3-pna-00, vendor HITACHI -- covered by core/fingerprint.py probe_profinet_dcp."
+description: >
+  Unauthenticated identity fingerprint for Hitachi HX-RIO3 series remote-I/O network adapters
+  (Modbus-TCP couplers) running the embedded lwIP web UI. A single read-only GET / returns the
+  management UI shell, whose title is Hitachi-branded ('Hitachi  Network Adapter' / 'Hitachi RIO3
+  Network Adapter') and which references the network_adapter.cgi UI; matching both identifies the
+  device as a Hitachi HX-RIO3 network adapter (FINGERPRINT_ONLY) for inventory. The Hitachi-branded
+  title is required specifically to distinguish the Hitachi rebrand from its Crevis FnIO OEM base, which
+  serves the same UI under a 'Crevis FnIO Network Adapter' title. Benign: the shell is served read-only
+  and without credentials, and this check touches none of the device's CGI handlers. No cve_id: device
+  identity is not a vulnerability. HTTP/80.

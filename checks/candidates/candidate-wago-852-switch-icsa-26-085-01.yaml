@@ -1,0 +1,65 @@
+# Candidate stub -- AutomationDirect-ingest firmware sweep 2026-12-26 (see
+# lab-notes/automationdirect-firmware-sweep-2026-12-26.md). NOT executable (no `kind`). WAGO 852
+# Industrial/Lean Managed Switch series, CISA ICSA-26-085-01 (released 2026-03-26), CERT@VDE-coordinated
+# (VDE-2026-020), reported by CERT@VDE to CISA.
+#
+# WHY A CANDIDATE, NOT ARMED: the headline flaw (CVE-2026-3587) is a hidden CLI-prompt function that
+# escapes the restricted CLI to full compromise -- a state-changing exploit, so standalone, never
+# auto-armed. The entry point in the firmware is an empty-password uid-0 `admin` account
+# (`admin::0:0:root:/root:/usr/sbin/vcm_cli` in /etc/passwd), reachable over telnet/ssh, landing in the
+# vcm_cli restricted shell that the hidden function escapes. That empty-admin design is the same class
+# the 2019 advisory flagged (CVE-2019-12550, below) on the sibling 852-303/1305/1505 models. No
+# WAGO-852-specific served HTTP marker is confirmed from the ingest firmware beyond a generic login
+# page, so no identity check is armed here either.
+#
+# FIRMWARE-CONFIRMED 2026-12-26 (unblob-extracted from the AutomationDirect ingest): the empty-password
+# uid-0 `admin` account persists even in the builds that FIX CVE-2026-3587 --
+# wago_fw0852-1813_v010201s1 (= V1.2.1.S1) and wago_fw0852-1813-0000-0001_v010203s1 (= V1.2.3.S1), the
+# exact fixed versions the advisory's mitigation table names. Web root carries var/www/login.htm and an
+# auth endpoint php/authentication/login.php.
+#
+# THE FINDING:
+#   CVE-2026-3587  CWE-912 hidden functionality. Unauthenticated remote attacker uses a hidden function
+#                  in the CLI prompt to escape the restricted interface -> full device compromise.
+#                  CVSS 3.1 base 10.0 CRITICAL, AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H (per CISA
+#                  ICSA-26-085-01; copied, never re-scored). Affected: 852-1812/1813/1816 and variants
+#                  prior to (and at) V1.2.1.S0 / V1.2.3.S0; fixed V1.2.1.S1 / V1.2.3.S1. Also 852-303,
+#                  -1305, -1505, -602, -603, -1605 at their listed versions.
+#   CVE-2019-12550 CWE-798 hardcoded credentials: empty/hardcoded users login over SSH/TELNET on WAGO
+#                  852-303 (<FW06), 852-1305 (<FW06), 852-1505 (<FW03). CVSS 3.0 base 9.8,
+#                  AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H (CISA ICSA-19-164-02; copied). This CVE names the
+#                  Industrial Managed line, not 852-1813 -- cited as the precedent for the same
+#                  empty-admin design seen in the 1813 firmware here.
+# TO ARM (identity only): confirm a served marker that distinguishes a WAGO 852 switch on an affected
+# firmware from a patched one (lab unit or a product/version-precise web string). The hidden-CLI
+# exploit stays a standalone script.
+
+check_id: candidate-wago-852-switch-icsa-26-085-01
+protocol: https
+cve_id: CVE-2026-3587
+severity: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H (10.0 CRITICAL) -- CVE-2026-3587 per CISA ICSA-26-085-01; CVE-2019-12550 is CVSS 3.0 9.8 per ICSA-19-164-02. Scores copied from the advisories, never re-scored."
+destructive: false
+disclosure_status: public
+confidence: low
+fingerprint_precondition:
+  vendor: "WAGO"
+  product: "852 Industrial / Lean Managed Switch series (852-1812/1813/1816, 852-303/1305/1505 and variants)"
+  version:
+    fixed: "V1.2.1.S1"   # per-model; 852-1813/000-001 fixed V1.2.3.S1 (ICSA-26-085-01)
+description: >
+  WAGO 852 managed switches, CISA ICSA-26-085-01: an unauthenticated remote attacker uses a hidden CLI
+  function (CVE-2026-3587, CWE-912, CVSS 10.0) to escape the restricted CLI reached via the firmware's
+  empty-password uid-0 `admin` account (telnet/ssh), leading to full compromise. The empty-admin design
+  matches the 2019 hardcoded-credential class (CVE-2019-12550) on the sibling 852-303/1305/1505 models.
+  Firmware-confirmed 2026-12-26: the empty-password `admin` still ships in the V1.2.1.S1 / V1.2.3.S1
+  builds that fix CVE-2026-3587. Candidate only: the hidden-CLI exploit is state-changing (standalone,
+  not auto-armed), and no product/version-precise served marker is confirmed from the ingest. Arm an
+  identity check only on a confirmed WAGO-852 web/telnet marker.
+advisory_url: "https://www.cisa.gov/news-events/ics-advisories/icsa-26-085-01"
+references:
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-26-085-01"
+- "https://certvde.com/en/advisories/VDE-2026-020"
+- "https://nvd.nist.gov/vuln/detail/CVE-2026-3587"
+- "https://www.cisa.gov/news-events/ics-advisories/icsa-19-164-02"
+- "https://nvd.nist.gov/vuln/detail/CVE-2019-12550"
+- "Firmware-confirmed 2026-12-26: AutomationDirect ingest wago_fw0852-1813_v010201s1 (V1.2.1.S1) and wago_fw0852-1813-0000-0001_v010203s1 (V1.2.3.S1), unblob-extracted -- /etc/passwd carries admin::0:0:root:/root:/usr/sbin/vcm_cli (empty password, uid 0); web root var/www/login.htm with php/authentication/login.php. See lab-notes/automationdirect-firmware-sweep-2026-12-26.md."
